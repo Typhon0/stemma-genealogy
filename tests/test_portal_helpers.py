@@ -9,6 +9,7 @@ images guards itself with ``pytest.importorskip("PIL.Image")``.
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -462,6 +463,10 @@ def test_apply_phase2_reports_lint_stale_warnings_on_dry_run_and_apply(config, m
 
     dry = apply_phase2(config, manifest)
     assert dry["dry_run"] is True and dry["valid"] is True
+    json.dumps(dry)  # strict: no default=str, so a non-JSON value (e.g. a GedcomLine) fails here
+    for warning in dry["warnings"]:
+        if warning["code"] == "stale_uncertainty_note":
+            assert isinstance(warning["line"], int)
     dry_codes = [warning["code"] for warning in dry["warnings"]]
     assert dry_codes == ["stale_uncertainty_note"]
     warning = dry["warnings"][0]
@@ -473,6 +478,10 @@ def test_apply_phase2_reports_lint_stale_warnings_on_dry_run_and_apply(config, m
     monkeypatch.setenv("STEMMA_PHASE", "2")
     applied = apply_phase2(config, manifest, dry_run=False)
     assert applied["dry_run"] is False and applied["valid"] is True
+    json.dumps(applied)  # strict: no default=str
+    for warning in applied["warnings"]:
+        if warning["code"] == "stale_uncertainty_note":
+            assert isinstance(warning["line"], int)
     assert applied["applied"] == [str(config.gedcom_path)]
     assert [warning["code"] for warning in applied["warnings"]] == dry_codes
     assert config.gedcom_path.read_text(encoding="utf-8") == STALE_GEDCOM

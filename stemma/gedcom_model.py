@@ -673,7 +673,7 @@ def legacy_compliance_warnings(document: GedcomDocument) -> list[GedcomIssue]:
                     "src_directly_on_indi",
                     "_SRC sits directly on INDI; cite a level-0 SOUR record instead",
                     "warning",
-                    line=line,
+                    line=line.number,
                     xref=line.xref,
                 )
             )
@@ -683,7 +683,7 @@ def legacy_compliance_warnings(document: GedcomDocument) -> list[GedcomIssue]:
                     "stat_under_birt",
                     "_STAT under BIRT is a legacy extension; record the status as a NOTE",
                     "warning",
-                    line=line,
+                    line=line.number,
                     xref=line.xref,
                 )
             )
@@ -693,7 +693,7 @@ def legacy_compliance_warnings(document: GedcomDocument) -> list[GedcomIssue]:
                     "titl_unbalanced_parentheses",
                     f"TITL has unbalanced parentheses: {line.value!r}",
                     "warning",
-                    line=line,
+                    line=line.number,
                     xref=line.xref,
                 )
             )
@@ -704,7 +704,7 @@ def legacy_compliance_warnings(document: GedcomDocument) -> list[GedcomIssue]:
                     "indi_missing_sex",
                     f"INDI {xref} has no SEX line",
                     "warning",
-                    line=record,
+                    line=record.number,
                     xref=xref,
                 )
             )
@@ -721,7 +721,7 @@ def legacy_compliance_warnings(document: GedcomDocument) -> list[GedcomIssue]:
                         "duplicate_sour",
                         f"Duplicate level-1 SOUR {value!r} appears {count} times under {location}",
                         "warning",
-                        line=root,
+                        line=root.number,
                         xref=root.xref,
                     )
                 )
@@ -747,7 +747,7 @@ def legacy_compliance_warnings(document: GedcomDocument) -> list[GedcomIssue]:
                     "quay3_on_approximate_date",
                     "QUAY 3 (certain reliability) contradicts an ABT/BEF/BET date precision",
                     "warning",
-                    line=line,
+                    line=line.number,
                     xref=line.xref,
                 )
             )
@@ -789,7 +789,7 @@ def chronology_warnings(document: GedcomDocument, *, posthumous_days: int = 300)
                     "baptism_before_birth",
                     f"{_name(person) or xref} baptism clearly precedes birth",
                     "warning",
-                    line=person,
+                    line=person.number,
                     xref=xref,
                 )
             )
@@ -802,7 +802,7 @@ def chronology_warnings(document: GedcomDocument, *, posthumous_days: int = 300)
                         "burial_before_death",
                         f"{_name(person) or xref} {tag} clearly precedes death",
                         "warning",
-                        line=person,
+                        line=person.number,
                         xref=xref,
                     )
                 )
@@ -822,7 +822,7 @@ def chronology_warnings(document: GedcomDocument, *, posthumous_days: int = 300)
                         "post_death_event",
                         f"{_name(person) or xref} {event.tag} is clearly after death beyond {posthumous_days} days",
                         "warning",
-                        line=event,
+                        line=event.number,
                         xref=xref,
                     )
                 )
@@ -845,7 +845,7 @@ def chronology_warnings(document: GedcomDocument, *, posthumous_days: int = 300)
                             "post_death_event",
                             f"MARR in {family_xref} is clearly after {role} {spouse_xref} death",
                             "warning",
-                            line=family,
+                            line=family.number,
                             xref=family_xref,
                         )
                     )
@@ -929,7 +929,7 @@ def possibly_living(
                     "possibly_living",
                     f"{name} has no confirmed death and no parseable life-event date; treat as possibly living",
                     "warning",
-                    line=person,
+                    line=person.number,
                     xref=xref,
                 )
             )
@@ -940,7 +940,7 @@ def possibly_living(
                     f"{name} has no confirmed death and a latest life-event date {latest.isoformat()} within "
                     f"{living_cutoff_years} years; treat as possibly living",
                     "warning",
-                    line=person,
+                    line=person.number,
                     xref=xref,
                 )
             )
@@ -993,7 +993,7 @@ def lint_stale(document: GedcomDocument) -> list[GedcomIssue]:
                         f"Note still mentions uncertainty although {xref} has an exact QUAY 3 event: "
                         f"{line.value[:80]!r}",
                         "warning",
-                        line=line,
+                        line=line.number,
                         xref=xref,
                     )
                 )
