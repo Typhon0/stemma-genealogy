@@ -175,6 +175,7 @@ def fetch_public_iiif(
     config: Any = None,
     state_dir: str | Path | None = None,
     opener: Any = None,
+    headers: Mapping[str, str] | None = None,
     max_bytes: int = MAX_IMAGE_BYTES,
 ) -> HTTPResult:
     """Allow ordinary public HTTP 200 IIIF responses unless explicitly disabled.
@@ -189,7 +190,7 @@ def fetch_public_iiif(
     if not public_iiif_allowed(cfg, portal):
         raise ConnectorError(f"Public IIIF is disabled for {portal} in stemma.yaml")
     try:
-        return fetch_public(url, opener=opener, max_bytes=max_bytes)
+        return fetch_public(url, opener=opener, headers=headers, max_bytes=max_bytes)
     except PublicAccessError as exc:
         status = exc.status_code
         if exc.reason != "challenge" and status not in _HITL_STATUSES:
@@ -439,6 +440,7 @@ def download_source(
     state_dir: str | Path | None = None,
     native_size: Any = None,
     min_ratio: float = 0.85,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Download one public source into staging with dedup and validation.
 
@@ -481,11 +483,15 @@ def download_source(
         if duplicate is not None:
             return duplicate
     try:
+        # An injected ``fetcher`` keeps its historical 1-argument call
+        # signature ``fetcher(url)``; ``headers`` only apply to the built-in
+        # public fetch path.
         response = fetcher(url) if fetcher is not None else fetch_public_iiif(
             url,
             portal=portal,
             config=cfg,
             state_dir=state_dir,
+            headers=headers,
         )
         status, headers, data = _response_parts(response, url)
     except PublicAccessError:
@@ -604,13 +610,20 @@ class PortalConnector:
             state_dir=self.state_dir,
         )
 
-    def fetch_public_iiif(self, url: str, *, opener: Any = None) -> HTTPResult:
+    def fetch_public_iiif(
+        self,
+        url: str,
+        *,
+        opener: Any = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> HTTPResult:
         return fetch_public_iiif(
             url,
             portal=self.portal,
             config=self.config,
             state_dir=self.state_dir,
             opener=opener,
+            headers=headers,
         )
 
     def download(
@@ -621,6 +634,7 @@ class PortalConnector:
         locator: SourceLocator | None = None,
         native_size: Any = None,
         min_ratio: float = 0.85,
+        headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         return download_source(
             url,
@@ -632,6 +646,7 @@ class PortalConnector:
             state_dir=self.state_dir,
             native_size=native_size,
             min_ratio=min_ratio,
+            headers=headers,
         )
 
 

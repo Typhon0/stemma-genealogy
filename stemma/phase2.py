@@ -15,7 +15,7 @@ from typing import Any, Iterable
 
 from .arbitration import resolved_entries
 from .config import RepoGuard, RepoGuardError, StemmaConfig
-from .gedcom_model import parse_gedcom
+from .gedcom_model import GedcomDocument, lint_stale, parse_gedcom
 from .index_check import TOMBSTONE_EVENTS, _tombstone_records, check_index, parse_index
 from .source_integrity import sha256_file
 from .state_io import file_lock
@@ -186,7 +186,13 @@ def _load_manifest(config: StemmaConfig, manifest: dict[str, Any] | str | Path |
     return value
 
 
-def _check_gedcom_bytes(data: bytes, config: StemmaConfig) -> None:
+def _check_gedcom_bytes(data: bytes, config: StemmaConfig) -> GedcomDocument:
+    """Validate staged GEDCOM bytes and return the parsed document.
+
+    The document is returned so callers (e.g. ``lint_stale``) never parse the
+    same ``.ged``/``.gedcom`` file twice.
+    """
+
     document = parse_gedcom(
         data,
         enforce_lf=bool(config.gedcom.get("enforce_lf", True)),
@@ -195,6 +201,7 @@ def _check_gedcom_bytes(data: bytes, config: StemmaConfig) -> None:
     report = document.check()
     if not report.valid:
         raise Phase2Error("Staged GEDCOM failed validation: " + "; ".join(item["code"] for item in report.errors))
+    return document
 
 
 def _check_index_tombstones(entries: list[dict[str, Any]], config: StemmaConfig) -> None:
@@ -301,6 +308,7 @@ def _apply_phase2_locked(
     value = _load_manifest(cfg, manifest)
     staging = cfg.staging_path.resolve()
     all_files = value["files"]
+    warnings: list[dict[str, Any]] = []
     verified: list[tuple[dict[str, Any], Path, Path, bytes]] = []
     for file in all_files:
         if not isinstance(file, dict):
@@ -344,7 +352,11 @@ def _apply_phase2_locked(
                 if sha256_file(destination) != str(planned_sha).lower():
                     raise Phase2Error(f"Destination content changed after planning: {destination}")
         if destination.suffix.lower() in {".ged", ".gedcom"}:
-            _check_gedcom_bytes(data, cfg)
+            document = _check_gedcom_bytes(data, cfg)
+            # Strictly non-blocking: stale-uncertainty findings are reported
+            # as warnings on both dry-run and apply, never raised.
+            for issue in lint_stale(document):
+                warnings.append({**issue.to_dict(), "path": destination.as_posix()})
         if destination.name == "INDEX.yaml" and "sources" in destination.parts:
             _check_index_manifest(file, cfg, all_files)
         verified.append((file, source, destination, data))
@@ -358,6 +370,7 @@ def _apply_phase2_locked(
             "stage_paths": stage_paths,
             "stage_commands": [["git", "add", "--", path] for path in stage_paths],
             "file_count": len(verified),
+            "warnings": warnings,
         }
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     backup_dir = cfg.state_path / "phase2_backups" / timestamp
@@ -393,6 +406,7 @@ def _apply_phase2_locked(
         "stage_commands": [["git", "add", "--", path] for path in stage_paths],
         "backup_dir": str(backup_dir),
         "file_count": len(applied),
+        "warnings": warnings,
     }
 
 
