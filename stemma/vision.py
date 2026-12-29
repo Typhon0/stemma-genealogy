@@ -49,7 +49,7 @@ SCREEN_SCHEMA: dict[str, Any] = {
     "required": ["doc_type", "zones_floues", "needs_escalation"],
     "properties": {
         "doc_type": {"type": "string"},
-        "zones_floues": {"type": "array"},
+        "zones_floues": {"type": "array", "items": {"type": "string"}},
         "needs_escalation": {"type": "boolean"},
     },
 }
@@ -58,7 +58,7 @@ TRANSCRIBE_SCHEMA: dict[str, Any] = {
     "required": ["text", "zones_floues", "needs_escalation"],
     "properties": {
         "text": {"type": "string"},
-        "zones_floues": {"type": "array"},
+        "zones_floues": {"type": "array", "items": {"type": "string"}},
         "needs_escalation": {"type": "boolean"},
     },
 }
