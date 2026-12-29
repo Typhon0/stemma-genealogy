@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -17,11 +19,13 @@ from .imaging import (
     ImagingError,
     _normalise_box,
     _open_image,
+    crop_sidecar_status,
     detect_contact_sheet,
     enhance_crop,
     prepare_image,
     verify_crop_sidecar,
 )
+from .source_integrity import sha256_file
 from .state_io import now_iso
 from .vision_budget import VisionBudget
 
@@ -41,6 +45,7 @@ class VisionResponseError(VisionError):
 
 SCREEN_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "additionalProperties": False,
     "required": ["doc_type", "zones_floues", "needs_escalation"],
     "properties": {
         "doc_type": {"type": "string"},
@@ -91,6 +96,12 @@ def validate_json_schema(payload: Any, schema: Mapping[str, Any]) -> dict[str, A
         expected = definition.get("type") if isinstance(definition, Mapping) else None
         if expected and not _type_matches(payload[key], expected):
             raise VisionResponseError("invalid_type", f"Vision response key {key} must be {expected}")
+    if schema.get("additionalProperties") is False:
+        extra = sorted(key for key in payload if key not in properties)
+        if extra:
+            raise VisionResponseError(
+                "unexpected_keys", f"Vision response has unexpected keys: {', '.join(extra)}"
+            )
     return dict(payload)
 
 
@@ -145,17 +156,18 @@ def validate_reading(
         reading["text"] = reading["transcription"]
     if kind not in {"screen", "transcribe"} and schema is None:
         raise ValueError("kind must be 'screen' or 'transcribe'")
-    selected_schema = schema or (SCREEN_SCHEMA if kind == "screen" else TRANSCRIBE_SCHEMA)
-    validated = validate_json_schema(reading, selected_schema)
     if kind == "screen":
         # vision_screen is navigation only: it must never carry promotable
-        # genealogical claims (parents, events, dates).
-        leaked = [key for key in PROMOTABLE_KEYS if key in validated]
+        # genealogical claims (parents, events, dates).  This semantic rule
+        # fires before schema closedness so its error code stays stable.
+        leaked = [key for key in PROMOTABLE_KEYS if key in reading]
         if leaked:
             raise VisionResponseError(
                 "screen_navigation_only",
                 f"vision_screen is navigation only; promotable keys are forbidden: {', '.join(leaked)}",
             )
+    selected_schema = schema or (SCREEN_SCHEMA if kind == "screen" else TRANSCRIBE_SCHEMA)
+    validated = validate_json_schema(reading, selected_schema)
     if validated["zones_floues"] and validated["needs_escalation"] is False:
         validated["needs_escalation"] = True
     return validated
@@ -199,12 +211,17 @@ def _request_prompt(kind: str, doc_type: str, targets: Any) -> str:
     )
 
 
-def _encoded_image(image_path: str | Path, preprocess: str, box: Any = None) -> tuple[bytes, float]:
+def _encoded_image(
+    image_path: str | Path,
+    preprocess: str,
+    box: Any = None,
+    upscale: float | int | None = None,
+) -> tuple[bytes, float]:
     image = _open_image(image_path)
     normalised = _normalise_box(box, image.width, image.height)
     if normalised is not None:
         image = image.crop(normalised)
-    processed, factor = prepare_image(image, preset=preprocess)
+    processed, factor = prepare_image(image, preset=preprocess, upscale=upscale)
     buffer = io.BytesIO()
     processed.save(buffer, format="PNG")
     return buffer.getvalue(), factor
@@ -217,12 +234,13 @@ def _openai_dispatch(
     model_name: str,
     preprocess: str,
     box: Any = None,
+    upscale: float | int | None = None,
 ) -> Any:
     try:
         import httpx
     except ImportError as exc:
         raise VisionError("http_missing", "Install stemma[vision] for the OpenAI-compatible backend") from exc
-    data, _ = _encoded_image(image_path, preprocess, box)
+    data, _ = _encoded_image(image_path, preprocess, box, upscale=upscale)
     encoded = base64.b64encode(data).decode("ascii")
     base_url = os.environ.get("STEMMA_VISION_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
@@ -255,35 +273,125 @@ def _openai_dispatch(
         raise VisionError("backend_http_error", f"Vision backend request failed: {exc}") from exc
 
 
+_AGY_READING_KEYS = ("structured_output", "response", "result", "output", "text", "content")
+_AGY_OK_STATUSES = {"SUCCESS", "OK", "COMPLETE", "COMPLETED"}
+_AGY_AUTH_MARKERS = ("auth", "login", "sign in", "credential")
+_AGY_PERMISSION_MARKERS = ("permission", "denied", "not allowed")
+
+
+def _strip_code_fences(text: str) -> str:
+    """Remove one optional markdown code fence wrapping a JSON payload."""
+
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
+
+
+def _parse_agy_output(stdout: str) -> str:
+    """Recover one JSON reading string from agy's stdout envelope.
+
+    Always returns a JSON string so callers can ``json.loads`` it directly.
+    Raises :class:`VisionError` with a machine-readable English code when the
+    envelope reports a failure status or no valid JSON object can be recovered.
+    """
+
+    text = stdout.strip()
+    envelope: Any = None
+    if text:
+        try:
+            envelope = json.loads(text)
+        except json.JSONDecodeError:
+            envelope = None
+    if isinstance(envelope, dict):
+        status = envelope.get("status")
+        if status is not None and str(status).strip().upper() not in _AGY_OK_STATUSES:
+            raise VisionError("agy_status_error", f"agy reported an unsuccessful status: {status!r}")
+        if ("text" in envelope or "doc_type" in envelope) and "zones_floues" in envelope:
+            # The envelope already is the reading itself.
+            return json.dumps(envelope, ensure_ascii=False)
+        for key in _AGY_READING_KEYS:
+            if key not in envelope:
+                continue
+            value = envelope[key]
+            if isinstance(value, dict):
+                return json.dumps(value, ensure_ascii=False)
+            if isinstance(value, str):
+                candidate = _strip_code_fences(value)
+                try:
+                    parsed = json.loads(candidate)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    return json.dumps(parsed, ensure_ascii=False)
+    # Fallback: the raw stdout itself may be the reading (optionally fenced).
+    candidate = _strip_code_fences(text)
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise VisionError("agy_invalid_json", f"agy did not return valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise VisionError("agy_invalid_json", "agy output is not a JSON object")
+    return json.dumps(parsed, ensure_ascii=False)
+
+
 def _agy_dispatch(
     image_path: str | Path,
     prompt: str,
     *,
     preprocess: str,
     box: Any = None,
+    model_name: str = "",
+    schema: Mapping[str, Any] | None = None,
+    upscale: float | int | None = None,
     cwd: str | Path | None = None,
 ) -> Any:
-    data, _ = _encoded_image(image_path, preprocess, box)
-    working_directory = Path(cwd or Path(image_path).resolve().parent)
-    working_directory.mkdir(parents=True, exist_ok=True)
-    temporary_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            prefix="stemma-vision-",
-            suffix=".png",
-            dir=working_directory,
-            delete=False,
-        ) as handle:
-            handle.write(data)
-            temporary_name = handle.name
-        command = ["agy", "--headless", "--effort", "low", "--prompt", prompt, temporary_name]
+    data, _ = _encoded_image(image_path, preprocess, box, upscale=upscale)
+    selected_schema = schema or TRANSCRIBE_SCHEMA
+    # Every temporary artifact lives inside this directory, never next to the
+    # source image; the context manager removes them on success and on error.
+    with tempfile.TemporaryDirectory(prefix="stemma-agy-") as temp_dir:
+        temp_path = Path(temp_dir)
+        crop_path = temp_path / "crop.png"
+        schema_path = temp_path / "schema.json"
+        crop_path.write_bytes(data)
+        schema_path.write_text(json.dumps(selected_schema, ensure_ascii=False), encoding="utf-8")
+        working_directory = Path(cwd) if cwd is not None else temp_path
+        full_prompt = (
+            f"The single image to analyze is at this absolute path: {crop_path}\n"
+            "Read that image only (read-only: do not modify, move, or delete it), "
+            "then follow the instruction below.\n\n"
+            f"{prompt}"
+        )
+        command = [
+            "agy",
+            "-p",
+            full_prompt,
+            "--output-format",
+            "json",
+            "--json-schema",
+            str(schema_path),
+            "--effort",
+            "low",
+            "--print-timeout",
+            "180s",
+        ]
+        if model_name and model_name != "server-default":
+            command.extend(["--model", model_name])
         try:
+            # 15s of grace above --print-timeout 180s so agy's own timeout
+            # fires first and its partial output remains inspectable.
             completed = subprocess.run(
                 command,
                 cwd=working_directory,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=195,
                 check=False,
             )
         except FileNotFoundError as exc:
@@ -291,14 +399,14 @@ def _agy_dispatch(
         except subprocess.TimeoutExpired as exc:
             raise VisionError("agy_timeout", "The agy backend timed out") from exc
         if completed.returncode != 0:
-            raise VisionError("agy_failed", f"agy exited {completed.returncode}: {completed.stderr.strip()}")
-        return completed.stdout
-    finally:
-        if temporary_name:
-            try:
-                Path(temporary_name).unlink()
-            except OSError:
-                pass
+            combined = f"{completed.stderr or ''}\n{completed.stdout or ''}".lower()
+            detail = (completed.stderr or completed.stdout or "").strip()
+            if any(marker in combined for marker in _AGY_AUTH_MARKERS):
+                raise VisionError("agy_auth_required", f"agy requires authentication before use: {detail}")
+            if any(marker in combined for marker in _AGY_PERMISSION_MARKERS):
+                raise VisionError("agy_permission_denied", f"agy was refused permission: {detail}")
+            raise VisionError("agy_failed", f"agy exited {completed.returncode}: {detail}")
+        return _parse_agy_output(completed.stdout or "")
 
 
 def _dispatch(
@@ -309,14 +417,32 @@ def _dispatch(
     model_name: str,
     preprocess: str,
     box: Any = None,
+    kind: str = "transcribe",
+    upscale: float | int | None = None,
     cwd: str | Path | None = None,
 ) -> Any:
     """Dispatch one call; tests can replace this function without network."""
 
     if backend_name == "openai":
-        return _openai_dispatch(image_path, prompt, model_name=model_name, preprocess=preprocess, box=box)
+        return _openai_dispatch(
+            image_path,
+            prompt,
+            model_name=model_name,
+            preprocess=preprocess,
+            box=box,
+            upscale=upscale,
+        )
     if backend_name == "agy":
-        return _agy_dispatch(image_path, prompt, preprocess=preprocess, box=box, cwd=cwd)
+        return _agy_dispatch(
+            image_path,
+            prompt,
+            preprocess=preprocess,
+            box=box,
+            model_name=model_name,
+            schema=SCREEN_SCHEMA if kind == "screen" else TRANSCRIBE_SCHEMA,
+            upscale=upscale,
+            cwd=cwd,
+        )
     raise VisionError("unknown_backend", f"Unsupported vision backend: {backend_name}")
 
 
@@ -401,6 +527,7 @@ def _run_call(
     backend: Callable[..., Any] | None,
     attempt: dict[str, Any],
     escalation: bool = False,
+    upscale: float | int | None = None,
 ) -> dict[str, Any]:
     reservation = None
     try:
@@ -410,11 +537,14 @@ def _run_call(
         engine = _model_name(config, escalation=escalation)
         attempt["backend"] = backend_name
         attempt["engine"] = engine
+        attempt["effective_preprocess"] = preprocess
+        attempt["effective_upscale"] = upscale
         request = {
             "image_path": str(image_path),
             "prompt": prompt,
             "kind": kind,
             "preprocess": preprocess,
+            "upscale": upscale,
             "box": box,
             "backend": backend_name,
             "engine": engine,
@@ -430,7 +560,8 @@ def _run_call(
                 model_name=engine,
                 preprocess=preprocess,
                 box=box,
-                cwd=image_path.parent,
+                kind=kind,
+                upscale=upscale,
             )
         reading = validate_reading(raw, kind)
         _finish_attempt(attempt, reading=reading, raw=raw)
@@ -512,20 +643,54 @@ def _validate_transcribe_crop(source: Path, box: Any, config: StemmaConfig) -> t
         image.close()
     assert normalised is not None
     left, top, right, bottom = normalised
+    # Pre-padding check: the requested box itself must be strictly smaller
+    # than the full page, before any safety padding is added.
     if (right - left) * (bottom - top) >= width * height:
         raise VisionError("crop_required", "The transcription box must be strictly smaller than the full page")
+    # Safety padding, clamped to the source dimensions.
+    pad_right = min(60, width)
+    pad_bottom = min(60, height)
+    effective = (left, top, min(right + pad_right, width), min(bottom + pad_bottom, height))
+    if effective == (0, 0, width, height):
+        # The padded box would cover the full page; shrink the padding so the
+        # effective crop stays strictly smaller and enhance_crop never marks
+        # the sidecar with full_page=True (is_act_crop=False).
+        if right < width:
+            pad_right = min(pad_right, width - right - 1)
+        elif bottom < height:
+            pad_bottom = min(pad_bottom, height - bottom - 1)
+    # Collision-free slug bound to the source bytes, the box, and the padding.
+    source_sha256 = sha256_file(source)
+    box_hash = hashlib.sha256(
+        f"{source_sha256}|{left},{top},{right},{bottom}|{pad_right},{pad_bottom}".encode()
+    ).hexdigest()[:8]
+    # Keep the slug filesystem-safe so config.crop_dir(slug) and the
+    # enhance_crop destination always agree on the same path.
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{source.stem}-{box_hash}").strip(".-") or f"crop-{box_hash}"
+    candidate = config.crop_dir(slug) / f"{slug}.png"
+    if candidate.is_file():
+        status = crop_sidecar_status(candidate)
+        if status.get("valid"):
+            meta = status.get("metadata") or {}
+            if (
+                meta.get("source_sha256") == source_sha256
+                and meta.get("box") == [left, top, right, bottom]
+                and meta.get("pad_right") == pad_right
+                and meta.get("pad_bottom") == pad_bottom
+            ):
+                # Exact same (source, box, padding): reuse the verified crop
+                # instead of failing on the no-clobber write.
+                return candidate, None
     # Materialize the sub-image through the same enhancement/sidecar path as
     # other act crops, so the backend never receives an unverified full page.
-    # Safety padding is disabled here: the box was already validated as
-    # strictly smaller, and padding must not silently grow it back to full page.
     crop = enhance_crop(
         source,
         normalised,
-        slug=f"{source.stem}-crop",
+        slug=slug,
         preset="raw_crop",
         config=config,
-        pad_right=0,
-        pad_bottom=0,
+        pad_right=pad_right,
+        pad_bottom=pad_bottom,
     )
     return Path(crop["output_path"]), None
 
@@ -545,10 +710,19 @@ def vision_transcribe(
     cfg = _config(config)
     budget_tool = _budget(budget, cfg)
     source = Path(image_path).expanduser().resolve()
+    dispatch_preprocess = preprocess
+    dispatch_upscale: float | int | None = None
     try:
         if box is None and verify_crop_sidecar(source):
             # A verified crop is already a deliberate act-level input.
-            pass
+            status = crop_sidecar_status(source)
+            sidecar_preset = (status.get("metadata") or {}).get("preset")
+            if sidecar_preset not in (None, "raw_crop"):
+                # enhance_crop already preprocessed (and possibly upscaled)
+                # this crop; dispatch raw bytes at 1.0 so the image is never
+                # preprocessed or upscaled a second time.
+                dispatch_preprocess = "raw_crop"
+                dispatch_upscale = 1.0
         elif detect_contact_sheet(source):
             raise VisionError("contact_sheet_rejected", "Contact sheets and multi-panel grids are not accepted")
         dispatch_path, dispatch_box = _validate_transcribe_crop(source, box, cfg)
@@ -566,16 +740,19 @@ def vision_transcribe(
             image_path=dispatch_path,
             prompt=_request_prompt("transcribe", doc_type, None),
             kind="transcribe",
-            preprocess=preprocess,
+            preprocess=dispatch_preprocess,
             box=dispatch_box,
             config=cfg,
             budget=budget_tool,
             budget_mode="transcribe",
             backend=backend,
             attempt=first_attempt,
+            upscale=dispatch_upscale,
         )
     except VisionError as exc:
         exc.result = _result(attempts)
+        exc.result["effective_preprocess"] = dispatch_preprocess
+        exc.result["effective_upscale"] = dispatch_upscale
         raise
     escalation_engine = os.environ.get("STEMMA_VISION_ESCALATION_MODEL", "")
     escalation_error: str | None = None
@@ -587,7 +764,7 @@ def vision_transcribe(
                 image_path=dispatch_path,
                 prompt=_request_prompt("transcribe", doc_type, None),
                 kind="transcribe",
-                preprocess=preprocess,
+                preprocess=dispatch_preprocess,
                 box=dispatch_box,
                 config=cfg,
                 budget=budget_tool,
@@ -595,11 +772,15 @@ def vision_transcribe(
                 backend=backend,
                 attempt=second_attempt,
                 escalation=True,
+                upscale=dispatch_upscale,
             )
         except VisionError as exc:
             # The first reading remains authoritative and preserved.
             escalation_error = str(exc)
-    return _result(attempts, escalation_error=escalation_error)
+    result = _result(attempts, escalation_error=escalation_error)
+    result["effective_preprocess"] = dispatch_preprocess
+    result["effective_upscale"] = dispatch_upscale
+    return result
 
 
 __all__ = [

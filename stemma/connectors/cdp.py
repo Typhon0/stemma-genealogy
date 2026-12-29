@@ -12,7 +12,8 @@ from urllib.request import Request, urlopen
 
 from ..config import USER_AGENT, StemmaConfig
 from ..source_integrity import write_bytes_noclobber
-from .iiif import call_opener
+from ._http import MAX_IMAGE_BYTES
+from .iiif import HTTPResult, call_opener
 
 
 class CDPError(RuntimeError):
@@ -141,29 +142,103 @@ class CDPClient:
     def info(self) -> dict[str, Any]:
         return self._run("info")
 
-    def eval(self, expression: str) -> Any:
-        return self._run("eval", expression=expression).get("result")
+    def targets(self) -> list[dict[str, Any]]:
+        """List the raw CDP target infos without attaching to any page."""
 
-    def navigate(self, url: str) -> dict[str, Any]:
-        return self._run("navigate", url=url)
+        return list(self._run("targets").get("targets") or [])
 
-    def fetch(self, url: str) -> dict[str, Any]:
-        return self._run("fetch", url=url)
+    @staticmethod
+    def _target_params(target_id: str | None, url_match: str | None) -> dict[str, Any]:
+        """Forward page-selection hints only when the caller provided them."""
 
-    def fetch_binary(self, url: str, destination: str | Path, *, allowed_root: str | Path | None = None) -> Path:
-        result = self._run("fetchBinary", url=url)
+        params: dict[str, Any] = {}
+        if target_id is not None:
+            params["target_id"] = target_id
+        if url_match is not None:
+            params["url_match"] = url_match
+        return params
+
+    def eval(self, expression: str, target_id: str | None = None, url_match: str | None = None) -> Any:
+        params = self._target_params(target_id, url_match)
+        return self._run("eval", expression=expression, **params).get("result")
+
+    def navigate(self, url: str, target_id: str | None = None, url_match: str | None = None) -> dict[str, Any]:
+        params = self._target_params(target_id, url_match)
+        return self._run("navigate", url=url, **params)
+
+    def fetch(self, url: str, target_id: str | None = None, url_match: str | None = None) -> dict[str, Any]:
+        params = self._target_params(target_id, url_match)
+        return self._run("fetch", url=url, **params)
+
+    def fetch_binary_response(
+        self,
+        url: str,
+        *,
+        target_id: str | None = None,
+        url_match: str | None = None,
+        max_bytes: int = MAX_IMAGE_BYTES,
+    ) -> HTTPResult:
+        """Fetch a binary payload through the page and keep the full response.
+
+        The byte cap is enforced twice: inside the page (before base64
+        encoding) and here on the decoded bytes.  Non-200 responses may carry
+        no payload at all; their body is then empty rather than an error, so
+        callers can inspect the status and headers of e.g. HTML challenges.
+        """
+
+        params: dict[str, Any] = {"url": url, "max_bytes": int(max_bytes)}
+        params.update(self._target_params(target_id, url_match))
+        result = self._run("fetchBinary", **params)
+        if result.get("error"):
+            raise CDPError(f"CDP fetchBinary failed: {result['error']}")
+        status = int(result.get("status", 200))
         encoded = result.get("data", result.get("base64"))
-        if not isinstance(encoded, str):
-            raise CDPError("CDP fetchBinary returned no base64 data")
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (ValueError, TypeError) as exc:
-            raise CDPError("CDP fetchBinary returned invalid base64") from exc
+        data: bytes | None = None
+        if isinstance(encoded, str) and encoded:
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise CDPError("CDP fetchBinary returned invalid base64") from exc
+        if data is None:
+            text = result.get("text")
+            if isinstance(text, str) and text:
+                # Text-only (e.g. HTML challenge) responses keep their bytes.
+                data = text.encode("utf-8")
+        if data is None:
+            if status != 200:
+                data = b""
+            else:
+                raise CDPError("CDP fetchBinary returned no base64 data")
+        if len(data) > int(max_bytes):
+            raise CDPError(f"CDP fetchBinary payload of {len(data)} bytes exceeds the {int(max_bytes)} byte cap")
+        return HTTPResult(
+            status=status,
+            headers=dict(result.get("headers") or {}),
+            body=data,
+            url=str(result.get("url") or url),
+        )
+
+    def fetch_binary(
+        self,
+        url: str,
+        destination: str | Path,
+        *,
+        allowed_root: str | Path | None = None,
+        target_id: str | None = None,
+        url_match: str | None = None,
+        max_bytes: int = MAX_IMAGE_BYTES,
+    ) -> Path:
+        result = self.fetch_binary_response(
+            url,
+            target_id=target_id,
+            url_match=url_match,
+            max_bytes=max_bytes,
+        )
         root = Path(allowed_root) if allowed_root else self.config.staging_path
         target = Path(destination)
         if not target.is_absolute():
             target = root / target
-        return write_bytes_noclobber(target, data, allowed_root=root)
+        return write_bytes_noclobber(target, result.body, allowed_root=root)
 
     # Keep the protocol spelling available to callers using the Node action.
     fetchBinary = fetch_binary

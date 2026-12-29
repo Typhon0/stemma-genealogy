@@ -150,5 +150,9 @@ def test_openai_and_agy_backends_are_mockable_without_network(
         preprocess="raw_crop",
     )
     assert json.loads(raw)["text"] == "ok"
-    assert commands[0][commands[0].index("--effort") + 1] == "low"
-    assert "--dangerously-skip-permissions" not in commands[0]
+    command = commands[0]
+    assert command[command.index("--effort") + 1] == "low"
+    assert "--dangerously-skip-permissions" not in command
+    assert "--headless" not in command
+    for flag in ("-p", "--output-format", "json", "--json-schema", "--print-timeout", "180s"):
+        assert flag in command
