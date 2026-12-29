@@ -17,7 +17,7 @@ def _add_root(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="stemma", description="Stemma genealogy research framework")
     parser.add_argument("--root", default=None, help="Repository root (or set STEMMA_REPO_ROOT)")
-    parser.add_argument("--version", action="version", version="stemma 0.1.2")
+    parser.add_argument("--version", action="version", version="stemma 0.1.3")
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     init = subcommands.add_parser("init", help="Create a synthetic-safe repository scaffold")

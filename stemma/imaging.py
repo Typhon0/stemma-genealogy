@@ -81,6 +81,26 @@ def _max_pixels(config: Any = None) -> int:
     return MAX_IMAGE_PIXELS
 
 
+def _overview_max_dim(config: Any = None, override: int | None = None) -> int | None:
+    """Resolve the overview downscale cap; ``None`` keeps full native resolution."""
+
+    if override is not None:
+        value = int(override)
+        if value <= 0:
+            raise ImagingError(f"overview_max_dim must be a positive integer, got {override!r}")
+        return value
+    if config is not None:
+        for source in (getattr(config, "vision", None), getattr(config, "raw", None)):
+            if isinstance(source, Mapping):
+                raw_value = source.get("overview_max_dim")
+                if raw_value is not None:
+                    value = int(raw_value)
+                    if value <= 0:
+                        raise ImagingError(f"overview_max_dim must be a positive integer, got {raw_value!r}")
+                    return value
+    return None
+
+
 def _open_image(image_path: str | Path, *, max_pixels: int | None = None) -> Any:
     """Open and fully load an image, applying EXIF orientation and pixel caps.
 
@@ -151,10 +171,13 @@ def prepare_image(
     result = image
     if preset in {"paleo_auto", "high_contrast"}:
         result = ImageOps.grayscale(result)
-        result = ImageOps.autocontrast(result, cutoff=1)
         if preset == "paleo_auto":
-            result = result.filter(ImageFilter.SHARPEN)
+            # cutoff=0 preserves pale iron-gall ink on black-bordered scans;
+            # a gentle unsharp mask replaces the harsh SHARPEN filter.
+            result = ImageOps.autocontrast(result, cutoff=0)
+            result = result.filter(ImageFilter.UnsharpMask(radius=1.0, percent=60, threshold=6))
         else:
+            result = ImageOps.autocontrast(result, cutoff=1)
             result = ImageEnhance.Contrast(result).enhance(2.0)
     if factor != 1:
         width = max(1, round(result.width * factor))
@@ -241,22 +264,36 @@ def _write_overview_marked(
     crop_box: tuple[int, int, int, int],
     source_width: int,
     source_height: int,
+    *,
+    max_dim: int | None = None,
 ) -> Path:
-    """Thumbnail the full source page with the crop rectangle drawn on it."""
+    """Write the source page with the crop rectangle drawn on it.
+
+    The overview keeps the native full resolution unless ``max_dim`` caps the
+    long edge.  The image is converted to RGB before drawing so the outline is
+    genuinely bright red even on grayscale, bilevel, or CMYK scans.
+    """
 
     from PIL import ImageDraw
 
+    Image = _image_module()
     overview = _open_image(source)
     try:
-        overview.thumbnail((512, 512))
+        if max_dim is not None and max(overview.width, overview.height) > max_dim:
+            overview.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        if overview.mode != "RGB":
+            rgb = overview.convert("RGB")
+            overview.close()
+            overview = rgb
         scale_x = overview.width / source_width if source_width else 1.0
         scale_y = overview.height / source_height if source_height else 1.0
         left, top, right, bottom = crop_box
+        stroke_width = max(3, round(max(overview.width, overview.height) / 400))
         draw = ImageDraw.Draw(overview)
         draw.rectangle(
             (left * scale_x, top * scale_y, right * scale_x, bottom * scale_y),
-            outline="red",
-            width=2,
+            outline=(220, 30, 30),
+            width=stroke_width,
         )
         overview_path = destination.with_name(f"{destination.stem}_overview.png")
         buffer = io.BytesIO()
@@ -340,7 +377,11 @@ def enhance_crop(
     config: Any = None,
     pad_right: int | float = 60,
     pad_bottom: int | float = 60,
+    pad_left: int | float = 0,
+    pad_top: int | float = 0,
     overview_marked: bool = True,
+    save_raw_crop: bool = True,
+    overview_max_dim: int | None = None,
     source_locator: Any = None,
     truncated_by_crop: bool = False,
     truncated_by_binding: bool = False,
@@ -353,9 +394,15 @@ def enhance_crop(
     ``pad_right``/``pad_bottom`` extend the requested box towards the source
     edges (int pixels, or a float fraction of the source dimension), clamped
     to the source dimensions, so edge content is not silently truncated.
-    ``overview_marked`` writes a thumbnail of the full source page with the
-    effective crop rectangle drawn on it, next to the crop as
-    ``<crop_stem>_overview.png``.
+    ``pad_left``/``pad_top`` extend the box towards the top-left corner with
+    the same rules; they default to 0 so existing callers are unaffected.
+    ``overview_marked`` writes the full source page with the effective crop
+    rectangle drawn on it, next to the crop as ``<crop_stem>_overview.png``;
+    it stays at native resolution unless ``overview_max_dim`` (or the
+    ``vision.overview_max_dim`` / top-level ``overview_max_dim`` config key)
+    caps the long edge.  Unless ``save_raw_crop`` is false and the crop is
+    not the full page, the untouched native-resolution crop is also saved
+    losslessly as ``<crop_stem>_raw.png``.
 
     Unless ``overwrite`` is true, an existing destination (or dangling
     symlink) is refused with :class:`FileExistsError`.  With
@@ -371,19 +418,25 @@ def enhance_crop(
     normalised_box = _normalise_box(box, source_width, source_height)
     resolved_pad_right = _resolve_pad(pad_right, source_width, name="pad_right")
     resolved_pad_bottom = _resolve_pad(pad_bottom, source_height, name="pad_bottom")
+    resolved_pad_left = _resolve_pad(pad_left, source_width, name="pad_left")
+    resolved_pad_top = _resolve_pad(pad_top, source_height, name="pad_top")
     if normalised_box is not None:
         left, top, right, bottom = normalised_box
         effective_box = (
-            left,
-            top,
+            max(0, left - resolved_pad_left),
+            max(0, top - resolved_pad_top),
             min(right + resolved_pad_right, source_width),
             min(bottom + resolved_pad_bottom, source_height),
         )
     else:
         effective_box = (0, 0, source_width, source_height)
     full_page = effective_box == (0, 0, source_width, source_height)
+    raw_crop_image: Any = None
     if normalised_box is not None:
         image = image.crop(effective_box)
+        if save_raw_crop and not full_page:
+            # Capture the untouched native-resolution crop before processing.
+            raw_crop_image = image
     processed, factor = prepare_image(image, preset=preset, upscale=upscale)
     clean_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", slug or source.stem).strip(".-")
     if not clean_slug:
@@ -395,6 +448,12 @@ def enhance_crop(
         enforce_crop_root=enforce_crop_root,
         overwrite=overwrite,
     )
+    raw_crop_path: Path | None = None
+    raw_crop_sha256: str | None = None
+    if raw_crop_image is not None:
+        raw_crop_path = destination.with_name(f"{destination.stem}_raw.png")
+        if not overwrite and os.path.lexists(raw_crop_path):
+            raise FileExistsError(f"Refusing to overwrite an existing raw crop: {raw_crop_path}")
     save_kwargs: dict[str, Any] = {}
     if destination.suffix.lower() in {".jpg", ".jpeg"}:
         if processed.mode not in {"RGB", "L"}:
@@ -407,9 +466,25 @@ def enhance_crop(
     processed.save(buffer, **save_kwargs)
     data = buffer.getvalue()
     _atomic_bytes(destination, data)
+    if raw_crop_image is not None and raw_crop_path is not None:
+        try:
+            raw_buffer = io.BytesIO()
+            raw_crop_image.save(raw_buffer, format="PNG")
+            raw_bytes = raw_buffer.getvalue()
+            _atomic_bytes(raw_crop_path, raw_bytes)
+            raw_crop_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        finally:
+            raw_crop_image.close()
     overview_path: Path | None = None
     if overview_marked:
-        overview_path = _write_overview_marked(source, destination, effective_box, source_width, source_height)
+        overview_path = _write_overview_marked(
+            source,
+            destination,
+            effective_box,
+            source_width,
+            source_height,
+            max_dim=_overview_max_dim(config, overview_max_dim),
+        )
     sidecar = destination.with_name(destination.name + ".meta.json")
     ex1, ey1, ex2, ey2 = effective_box
     metadata = {
@@ -422,7 +497,11 @@ def enhance_crop(
         "crop_rect": {"x": ex1, "y": ey1, "w": ex2 - ex1, "h": ey2 - ey1},
         "pad_right": resolved_pad_right,
         "pad_bottom": resolved_pad_bottom,
+        "pad_left": resolved_pad_left,
+        "pad_top": resolved_pad_top,
         "overview_marked": str(overview_path) if overview_path is not None else None,
+        "raw_crop_path": str(raw_crop_path) if raw_crop_path is not None else None,
+        "raw_crop_sha256": raw_crop_sha256,
         "truncated_by_crop": bool(truncated_by_crop),
         "truncated_by_binding": bool(truncated_by_binding),
         "living_neighbors_checked": False,

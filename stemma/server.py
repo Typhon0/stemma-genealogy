@@ -128,6 +128,8 @@ def enhance_crop(
         slug=slug,
         preset=preset,
         config=cfg,
+        pad_left=40,
+        pad_top=40,
         enforce_crop_root=True,
     )
 
