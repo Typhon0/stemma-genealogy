@@ -4,7 +4,11 @@
 image crops, bounded vision calls, and safety-first portal connectors, with a human
 in the loop at every promotion step.
 
-`MIT` · `Python 3.11+` · `1 core dependency (pyyaml)` · `199 offline tests` · `FastMCP stdio`
+[![CI](https://github.com/Typhon0/stemma-genealogy/actions/workflows/ci.yml/badge.svg)](https://github.com/Typhon0/stemma-genealogy/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+`1 core dependency (pyyaml)` · `199 offline tests` · `FastMCP stdio`
 
 [Français](README.fr.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
 
@@ -37,6 +41,8 @@ Most genealogy scripts scrape first and ask questions later. Stemma inverts that
 ## Quick start (60 seconds)
 
 ```bash
+git clone https://github.com/Typhon0/stemma-genealogy.git && cd stemma-genealogy
+
 # Everything (core + mcp + vision + dev)
 uv sync --all-extras
 
