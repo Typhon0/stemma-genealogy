@@ -1,0 +1,24 @@
+# Consignes pour les agents du dépôt Stemma
+
+Utilisez l’anglais pour le code, la CLI, les codes d’erreur et les docstrings.
+N’utilisez que des fixtures synthétiques comme Jean Dupont, Marie Martin et
+Commune-Test. Ne copiez aucune donnée privée, empreinte privée ou chemin local
+privé dans ce dépôt.
+
+## Limites de recherche
+
+- La phase 1 est une transcription littérale, sans interprétation ni fusion
+  automatique.
+- Couvrez tout l’acte avant de clore : officier, signatures et continuation.
+- Mettez en pause pour un humain devant un challenge. Les endpoints IIIF
+  officiels publics répondant HTTP 200 sans challenge restent autorisés sauf
+  désactivation dans `stemma.yaml`.
+- Ne publiez pas de données sur les personnes vivantes et ne prenez pas de
+  décision automatisée les concernant.
+- Gardez l’état de vision dans `state/`, jamais dans `staging/`.
+
+## Autorité de validation
+
+`pre-commit` est seulement une hygiène : il ne peut pas arrêter
+`git commit --no-verify`. La vraie autorité est `phase2 apply` vérifié suivi
+ d’une validation humaine.

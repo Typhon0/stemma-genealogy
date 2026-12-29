@@ -1,0 +1,24 @@
+# Stemma repository agents
+
+Use English for code, CLI messages, error codes, and docstrings. Use only
+synthetic fixtures such as Jean Dupont, Marie Martin, and Commune-Test in
+examples and tests. Never copy private tree data, private hashes, or private
+local paths into this repository.
+
+## Research boundaries
+
+- Phase 1 is literal transcription, not interpretation or automatic merging.
+- Cover the whole act before closing: officer, signatures, and continuation.
+- Pause for a human when a portal presents a challenge. Public official IIIF
+  endpoints returning an unchallenged HTTP 200 may be used unless disabled in
+  `stemma.yaml`.
+- Do not publish or make automated decisions about living persons.
+- Keep vision state in `state/`, never in `staging/`; writes to staging are
+  no-clobber and disposable files go to recoverable trash.
+
+## Validation authority
+
+`pre-commit` is hygiene only and cannot stop `git commit --no-verify`. Real
+authority is a verified `phase2 apply` followed by human validation. Run
+`stemma gedcom-check`, `stemma index-check`, and the test suite before asking
+for that validation.

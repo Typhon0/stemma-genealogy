@@ -1,0 +1,29 @@
+paths:
+  gedcom: data/tree.ged
+  sources: sources
+  index: sources/INDEX.yaml
+  individuals: individuals
+  research: research
+  staging: staging
+  state: state
+  exports: data/exports
+  journal: JOURNAL.md
+  crops: /tmp/stemma_crops
+vision:
+  backend: openai
+  effort_locked: low
+connectors:
+  cdp_url: null
+  cdp_probe_urls: []
+  min_delay_s: 1.5
+  user_agent: stemma-genealogy/0.1
+  portals: {}
+gedcom:
+  enforce_lf: true
+  forbid_bom: true
+  max_age: 120
+  min_parent_age: 12
+  min_marriage_age: 12
+  posthumous_days: 300
+  living_cutoff_years: 110
+  phonetic_variants: {}

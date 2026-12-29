@@ -1,0 +1,9 @@
+.venv/
+.serena/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+*.part

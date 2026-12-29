@@ -1,0 +1,407 @@
+"""FastMCP stdio server and compact, schema-safe tool functions."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _config() -> Any:
+    from .config import StemmaConfig
+
+    return StemmaConfig.load(required=False)
+
+
+def _assert_symlink_safe(raw_path: str | Path, allowed_roots: tuple[Path, ...]) -> Path:
+    """Resolve *raw_path* confined to *allowed_roots*, refusing symlinks.
+
+    The final component and every existing component between the allowed root
+    and the target are rejected when they are symlinks (dangling ones
+    included), checked *before* resolution can hide them; the resolved path
+    must additionally stay inside one of the allowed roots.
+    """
+
+    from .config import RepoGuardError
+
+    raw = Path(raw_path).expanduser()
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    roots = tuple(Path(root).expanduser().resolve() for root in allowed_roots)
+    candidate = raw.resolve()
+    root = next((item for item in roots if candidate.is_relative_to(item)), None)
+    if root is None:
+        raise RepoGuardError(f"Path escapes authorized roots: {candidate}")
+    current = raw
+    while current.resolve().is_relative_to(root):
+        if current.is_symlink():
+            raise RepoGuardError(f"Symlinked path component is refused: {current}")
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return candidate
+
+
+def _gedcom_source(gedcom_text: str | None, gedcom_path: str | None) -> Any:
+    from .gedcom_model import parse_gedcom
+
+    if gedcom_text is not None:
+        return parse_gedcom(gedcom_text)
+    cfg = _config()
+    path = _assert_symlink_safe(gedcom_path, (cfg.root,)) if gedcom_path else cfg.gedcom_path
+    return parse_gedcom(path)
+
+
+def gedcom_query(
+    query: str,
+    mode: str = "fuzzy",
+    max_results: int = 15,
+    offset: int = 0,
+    fields: list[str] | None = None,
+    gedcom_text: str | None = None,
+    gedcom_path: str | None = None,
+) -> dict[str, Any]:
+    """Search individuals with compact pagination."""
+
+    document = _gedcom_source(gedcom_text, gedcom_path)
+    return document.query(query, mode, max_results, offset, fields)
+
+
+def gedcom_audit(gedcom_text: str | None = None, gedcom_path: str | None = None) -> dict[str, Any]:
+    """Run structural and biological GEDCOM checks."""
+
+    document = _gedcom_source(gedcom_text, gedcom_path)
+    return dict(document.audit(_config().gedcom))
+
+
+def gedcom_check(gedcom_text: str | None = None, gedcom_path: str | None = None) -> dict[str, Any]:
+    """Run strict structural GEDCOM checks."""
+
+    document = _gedcom_source(gedcom_text, gedcom_path)
+    return dict(document.check())
+
+
+def index_check(index_path: str | None = None) -> dict[str, Any]:
+    """Run the strict read-only source index checker."""
+
+    from .index_check import check_index
+
+    cfg = _config()
+    path = _assert_symlink_safe(index_path, (cfg.root,)) if index_path else cfg.index_path
+    # Tombstones are always selected server-side; callers cannot bypass them.
+    tombstones = cfg.state_path / "src_tombstones.jsonl"
+    return dict(check_index(path, sources_root=cfg.sources_path, tombstones_path=tombstones))
+
+
+def convert_republican_date(date_str: str, direction: str = "to_gregorian") -> str:
+    """Convert a Republican/Gregorian date through the lazy optional dependency."""
+
+    from .dates import convert_republican_date as convert
+
+    return convert(date_str, direction)
+
+
+def _image_roots(cfg: Any) -> tuple[Path, ...]:
+    """Roots an MCP-supplied image path may live under."""
+
+    return (cfg.staging_path, cfg.sources_path, cfg.crops_path)
+
+
+def enhance_crop(
+    image_path: str,
+    box: list[int] | None = None,
+    preset: str = "paleo_auto",
+    slug: str | None = None,
+    output_path: str | None = None,
+) -> dict[str, Any]:
+    """Create a verified act crop and return its sidecar metadata."""
+
+    from .imaging import enhance_crop as enhance
+
+    cfg = _config()
+    safe_image = _assert_symlink_safe(image_path, _image_roots(cfg))
+    return enhance(
+        safe_image,
+        box,
+        output_path,
+        slug=slug,
+        preset=preset,
+        config=cfg,
+        enforce_crop_root=True,
+    )
+
+
+def vision_screen(
+    image_path: str,
+    targets: Any = None,
+    doc_type: str = "auto",
+    preprocess: str = "paleo_auto",
+) -> dict[str, Any]:
+    """Screen one page without escalation or privileged engine selectors."""
+
+    from .vision import vision_screen as screen
+
+    cfg = _config()
+    return screen(_assert_symlink_safe(image_path, _image_roots(cfg)), targets, doc_type, preprocess, config=cfg)
+
+
+def vision_transcribe(
+    image_path: str,
+    box: list[int] | None = None,
+    doc_type: str = "auto",
+    preprocess: str = "paleo_auto",
+) -> dict[str, Any]:
+    """Transcribe a verified crop with at most one server-side escalation."""
+
+    from .vision import vision_transcribe as transcribe
+
+    cfg = _config()
+    return transcribe(_assert_symlink_safe(image_path, _image_roots(cfg)), box, doc_type, preprocess, config=cfg)
+
+
+def budget_status() -> dict[str, Any]:
+    """Return the current human-controlled vision budget."""
+
+    from .vision_budget import budget_status as status
+
+    return status(_config())
+
+
+def registry_log(
+    query: str = "",
+    portal: str | None = None,
+    status: str | None = None,
+    entry: dict[str, Any] | None = None,
+) -> Any:
+    """Query the registry, or append an explicitly supplied human entry."""
+
+    cfg = _config()
+    if entry is not None:
+        from .registry import add_registry_entry
+
+        return add_registry_entry(entry, config=cfg)
+    from .registry import query_registry
+
+    return query_registry(query, config=cfg, portal=portal, status=status)
+
+
+def hitl_status(portal: str | None = None) -> dict[str, Any]:
+    """Read active HITL pauses; resolution is intentionally human-only."""
+
+    from .hitl import get_active_pauses
+    from .hitl import hitl_status as status
+
+    cfg = _config()
+    if portal is not None:
+        active = get_active_pauses(portal, config=cfg)
+        return {"active_count": len(active), "active": active, "pauses": active}
+    return status(cfg)
+
+
+def matchid_search(query: str, page: int = 1, size: int = 20, max_pages: int = 1) -> dict[str, Any]:
+    """Search MatchID with bounded pagination and the living-persons notice."""
+
+    from .connectors.matchid import MatchidError
+    from .connectors.matchid import matchid_search as search
+
+    if not 1 <= max_pages <= 5:
+        return _structured_error(
+            f"max_pages must be between 1 and 5, got {max_pages}",
+            "invalid_max_pages",
+            "Use max_pages between 1 and 5",
+        )
+    try:
+        result = search(
+            query,
+            page=page,
+            size=size,
+            max_pages=max_pages,
+            config=_config(),
+            fail_fast_retry_after_s=10.0,
+            deadline_s=15.0,
+        )
+    except MatchidError as exc:
+        if exc.code == "rate_limited":
+            return {
+                "error": str(exc),
+                "code": "rate_limited",
+                "retry_after_s": exc.retry_after_s,
+                "remedy": exc.remedy,
+            }
+        raise
+    # The MCP surface drops the redundant raw pages payload; Python callers
+    # of MatchidClient.search() keep it.
+    result.pop("pages", None)
+    return result
+
+
+def _structured_error(error: str, code: str, remedy: str, **extra: Any) -> dict[str, Any]:
+    """Compact structured error for MCP clients: what happened, code, and fix."""
+
+    return {"error": str(error), "code": str(code), "remedy": str(remedy), **extra}
+
+
+def _wrap_tool(function: Any) -> Any:
+    """Wrap a tool so expected domain errors become structured MCP results.
+
+    Direct Python calls to the unwrapped functions keep raising; only the MCP
+    registration layer converts.  ``HitlPauseError`` always propagates so a
+    human-in-the-loop pause is never masked by an error payload.
+    """
+
+    import functools
+
+    @functools.wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        from .config import ConfigError, RepoGuardError
+        from .connectors.matchid import MatchidError
+        from .hitl import HitlPauseError
+        from .imaging import ImagingError
+
+        try:
+            return function(*args, **kwargs)
+        except HitlPauseError:
+            raise
+        except RepoGuardError as exc:
+            return _structured_error(
+                str(exc),
+                "path_refused",
+                "Use a path inside the repository root (staging/, sources/ or crops/) and avoid symlinks",
+            )
+        except ConfigError as exc:
+            return _structured_error(
+                str(exc),
+                "config_error",
+                "Check stemma.yaml or set STEMMA_REPO_ROOT to a valid repository",
+            )
+        except ImagingError as exc:
+            return _structured_error(
+                str(exc),
+                "imaging_error",
+                "Provide a valid image under staging/, sources/ or crops/ and a writable output path",
+            )
+        except MatchidError as exc:
+            return _structured_error(
+                str(exc),
+                exc.code or "matchid_error",
+                exc.remedy or "Retry later with a narrower query",
+                retry_after_s=exc.retry_after_s,
+            )
+
+    return wrapper
+
+
+_READ_ONLY_LOCAL_TOOLS = {
+    "gedcom_query",
+    "gedcom_audit",
+    "gedcom_check",
+    "index_check",
+    "convert_republican_date",
+    "budget_status",
+    "hitl_status",
+}
+_READ_ONLY_NETWORK_TOOLS = {"matchid_search"}
+_LOCAL_WRITE_TOOLS = {"enhance_crop", "registry_log"}
+_EXTERNAL_VISION_TOOLS = {"vision_screen", "vision_transcribe"}
+
+
+def _tool_annotations(name: str, annotations_cls: Any) -> Any:
+    """Honest MCP ToolAnnotations for one tool, built lazily in build_server."""
+
+    if annotations_cls is None:
+        return None
+    if name in _READ_ONLY_LOCAL_TOOLS:
+        return annotations_cls(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+    if name in _READ_ONLY_NETWORK_TOOLS:
+        return annotations_cls(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+    if name in _LOCAL_WRITE_TOOLS:
+        return annotations_cls(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+    if name in _EXTERNAL_VISION_TOOLS:
+        return annotations_cls(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+    return None
+
+
+TOOL_FUNCTIONS = (
+    gedcom_query,
+    gedcom_audit,
+    gedcom_check,
+    index_check,
+    convert_republican_date,
+    enhance_crop,
+    vision_screen,
+    vision_transcribe,
+    budget_status,
+    registry_log,
+    hitl_status,
+    matchid_search,
+)
+
+
+def build_server() -> Any:
+    """Build FastMCP lazily, with an actionable missing-extra error."""
+
+    try:
+        from fastmcp import FastMCP
+    except ImportError as exc:
+        raise RuntimeError("Install stemma[mcp] to run the Stemma MCP server") from exc
+    try:
+        from mcp.types import ToolAnnotations
+    except ImportError:
+        ToolAnnotations = None  # type: ignore[assignment]
+    try:
+        server = FastMCP("stemma", show_banner=False)
+    except TypeError:
+        server = FastMCP("stemma")
+    for function in TOOL_FUNCTIONS:
+        annotations = _tool_annotations(function.__name__, ToolAnnotations)
+        registered = False
+        if annotations is not None:
+            try:
+                server.tool(annotations=annotations)(_wrap_tool(function))
+                registered = True
+            except TypeError:
+                registered = False
+        if not registered:
+            server.tool()(_wrap_tool(function))
+    return server
+
+
+def main() -> int:
+    """Run stdio MCP, or print a clean installation instruction."""
+
+    try:
+        server = build_server()
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        server.run(transport="stdio", show_banner=False)
+    except TypeError:
+        server.run(transport="stdio")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+__all__ = [
+    "TOOL_FUNCTIONS",
+    "_structured_error",
+    "_wrap_tool",
+    "budget_status",
+    "build_server",
+    "convert_republican_date",
+    "enhance_crop",
+    "gedcom_audit",
+    "gedcom_check",
+    "gedcom_query",
+    "hitl_status",
+    "index_check",
+    "main",
+    "matchid_search",
+    "registry_log",
+    "vision_screen",
+    "vision_transcribe",
+]

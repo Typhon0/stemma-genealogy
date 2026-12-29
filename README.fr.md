@@ -1,0 +1,75 @@
+# Stemma
+
+Stemma est un framework Python open source sous licence MIT pour la recherche
+généalogique rigoureuse. La version 0.1 est une tranche verticale : validation
+GEDCOM et index de sources, état humain durable, crops vérifiés, appels vision
+limités et connecteurs prudents. Les exemples sont synthétiques ; les arbres
+privés, empreintes privées et chemins locaux privés n’ont pas leur place ici.
+
+## Installation
+
+Python 3.11 ou supérieur est requis.
+
+```bash
+uv sync --all-extras
+uv run pytest
+uv run ruff check .
+uv run stemma --help
+```
+
+Le paquet de base ne dépend que de `pyyaml`. Les extras `mcp` et `vision`
+installent respectivement FastMCP/conversion de dates et traitement d’images.
+
+## Initialiser un dépôt
+
+```bash
+stemma init /tmp/stemma-demo
+cd /tmp/stemma-demo
+stemma gedcom-check
+stemma index-check
+```
+
+Le modèle est copié depuis `stemma/_template` dans la wheel ou depuis le
+répertoire `template/` du checkout éditable. Les fixtures utilisent uniquement
+Jean Dupont, Marie Martin et Commune-Test.
+
+## Sécurité et autorité humaine
+
+- Les contrôles GEDCOM signalent les lignes malformées, pointeurs cassés,
+  liens familiaux non réciproques et imbrications invalides.
+- `sources/INDEX.yaml` est vérifié en lecture seule, sans réparation aveugle.
+- Les téléchargements utilisent validation MIME/magic bytes, écriture
+  no-clobber, fichiers `.part` et sidecars `.error.json`.
+- Le budget vision reste dans `state/`, jamais dans `staging/`. Les rejets de
+  préflight ne consomment rien et aucun remboursement automatique n’a lieu.
+- `vision_transcribe` exige une box strictement plus petite ou un sidecar de
+  crop vérifié. Chaque lecture est conservée dans `attempts`.
+- Un challenge portail crée une pause HITL et lève `HitlPauseError` : aucun
+  contournement automatique. Les endpoints IIIF publics officiels répondant
+  HTTP 200 sans challenge restent autorisés sauf désactivation dans
+  `stemma.yaml`.
+- Les résultats MatchID contiennent un avertissement explicite sur les
+  personnes vivantes.
+
+La phase 1 est une transcription littérale. Avant de clore un acte, couvrez
+l’officier, les signatures et la continuation. Les lectures concurrentes sont
+arbitrées par un humain avec une référence.
+
+`pre-commit` est seulement une hygiène : il ne peut pas arrêter
+`git commit --no-verify`. La vraie autorité est `phase2 apply` vérifié suivi
+d’une validation humaine. L’application hors dry-run exige `STEMMA_PHASE=2` et
+retourne des chemins explicites pour `git add --`, jamais `git add -A`.
+
+## MCP
+
+```bash
+stemma-mcp
+# ou
+stemma mcp
+```
+
+Le serveur stdio expose des outils compacts et paginés. Les sélecteurs
+privilégiés de moteur, crop, budget, phase et effort ne sont pas des paramètres
+d’outils. Sans l’extra, le message est `Install stemma[mcp]`.
+
+Voir `skills/stemma-genealogie/SKILL.fr.md` pour le workflow de recherche.

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stemma"
+version = "0.1.0"
+description = "A clean, open-source genealogy research framework"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Stemma contributors" }]
+dependencies = ["pyyaml>=6.0"]
+
+[project.optional-dependencies]
+mcp = ["fastmcp>=4.2,<4.3", "mcp>=2.4,<3", "rapidfuzz>=3.6", "convertdate>=2.4"]
+vision = ["opencv-python-headless>=4.10", "pillow>=10.4", "httpx>=0.27"]
+all = ["stemma[mcp,vision]"]
+dev = ["pytest>=8.0", "ruff>=0.8"]
+
+[project.scripts]
+stemma = "stemma.cli:main"
+stemma-mcp = "stemma.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["stemma"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"template" = "stemma/_template"
+
+[tool.hatch.build.targets.sdist]
+include = ["/stemma", "/template", "/tests", "/README.md", "/README.fr.md", "/LICENSE", "/pyproject.toml"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

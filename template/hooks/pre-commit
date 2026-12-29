@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+# This hook is hygiene only: it cannot stop a deliberate --no-verify.
+# The real authority is phase2 apply plus human validation.
+if ! command -v stemma >/dev/null 2>&1; then
+    echo "stemma is missing; install the project before committing" >&2
+    exit 1
+fi
+
+stemma audit-staged
