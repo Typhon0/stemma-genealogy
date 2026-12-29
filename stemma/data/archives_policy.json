@@ -1,0 +1,237 @@
+{
+  "about": {
+    "description": "Curated host policy for genealogy portals: whether automated public fetches are allowed, human-only, or locked.",
+    "attribution": "Curation approach adapted from the ethical-genealogy-agent-kit project (MIT License, commit d4785f2).",
+    "policy_statuses": ["allow", "human_only", "locked"],
+    "read": "2026-12-29",
+    "by": "stemma contributors",
+    "notes": "policy_status 'allow' means ordinary public HTTP fetches are acceptable within rate limits; 'human_only' means a human must use the site interactively and no automated fetch is attempted; 'locked' means the portal forbids automated access. Unknown hosts are 'unknown' and allowed with a warning. This file is curated data, not legal advice; re-read the linked terms before changing a status."
+  },
+  "archives": [
+    {
+      "hosts": ["familysearch.org"],
+      "name": "FamilySearch",
+      "policy_status": "locked",
+      "why": "Terms of use prohibit automated access to the records platform; use the site interactively as a human.",
+      "terms": "https://www.familysearch.org/en/legal/terms-of-use",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["geneanet.org"],
+      "name": "Geneanet",
+      "policy_status": "human_only",
+      "why": "Community genealogy platform; search and consult interactively, respect members' trees and privacy choices.",
+      "terms": "https://www.geneanet.org/en/legal/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["filae.com"],
+      "name": "Filae",
+      "policy_status": "human_only",
+      "why": "Commercial subscription platform; automated extraction is not permitted, use the web interface as a human.",
+      "terms": "https://www.filae.com/conditions",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["gallica.bnf.fr"],
+      "name": "Gallica (BnF)",
+      "policy_status": "human_only",
+      "why": "Digital library of the BnF; the reading interface is for human use. The public SRU/OAI APIs remain the sanctioned machine route where documented.",
+      "terms": "https://www.bnf.fr/en/legal-notices",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["recherche-anom.culture.gouv.fr"],
+      "name": "ANOM (Archives nationales d'outre-mer)",
+      "policy_status": "human_only",
+      "why": "French overseas archives portal; consult the reading room interface as a human.",
+      "terms": "https://recherche-anom.culture.gouv.fr/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["belgicapress.be"],
+      "name": "BelgicaPress (KBR)",
+      "policy_status": "human_only",
+      "why": "Belgian historical newspapers platform; use the search interface interactively.",
+      "terms": "https://www.belgicapress.be/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["openarchieven.nl", "openarch.nl"],
+      "name": "Open Archieven",
+      "policy_status": "human_only",
+      "why": "Dutch archive portal website is for human search; use the documented public API hosts (api.openarchieven.nl) for machine queries.",
+      "terms": "https://www.openarchieven.nl/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["api.openarchieven.nl", "api.openarch.nl"],
+      "name": "Open Archieven API",
+      "policy_status": "allow",
+      "why": "Documented public API for the Open Archieven data; ordinary public HTTP within rate limits.",
+      "terms": "https://www.openarchieven.nl/api",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["delpher.nl"],
+      "name": "Delpher (KB)",
+      "policy_status": "human_only",
+      "why": "Dutch historical newspapers/books website; human search interface. The KB SRU services (jsru.kb.nl) are the sanctioned machine route.",
+      "terms": "https://www.delpher.nl/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["jsru.kb.nl", "resolver.kb.nl"],
+      "name": "KB SRU/resolver services",
+      "policy_status": "allow",
+      "why": "Documented public SRU and resolver services of the Dutch National Library (KB).",
+      "terms": "https://www.kb.nl/en/research-and-innovation/digital-services",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["wiewaswie.nl"],
+      "name": "WieWasWie",
+      "policy_status": "human_only",
+      "why": "Dutch civil-registration search portal; use the website interactively as a human.",
+      "terms": "https://www.wiewaswie.nl/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["antenati.cultura.gov.it", "dam-antenati.cultura.gov.it", "iiif-antenati.cultura.gov.it", "antenati.san.beniculturali.it"],
+      "name": "Portale Antenati (Ministero della Cultura)",
+      "policy_status": "human_only",
+      "why": "Italian state archives portal; the consultation interface (including its IIIF viewers) is intended for human use.",
+      "terms": "https://antenati.cultura.gov.it/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["matricula-online.eu"],
+      "name": "Matricula Online",
+      "policy_status": "human_only",
+      "why": "European church-register portal; consult the viewer interactively as a human.",
+      "terms": "https://data.matricula-online.eu/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["archion.de"],
+      "name": "Archion",
+      "policy_status": "human_only",
+      "why": "German church-register subscription platform; automated access is not permitted, use the web interface as a human.",
+      "terms": "https://www.archion.de/de/agb/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["ancestry.com", "ancestry.fr", "ancestry.co.uk", "ancestry.de", "ancestry.ca"],
+      "name": "Ancestry",
+      "policy_status": "human_only",
+      "why": "Commercial subscription platform; its terms prohibit automated extraction, use the website as a human.",
+      "terms": "https://www.ancestry.com/cs/legal/termsandconditions",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["myheritage.com", "myheritage.fr", "myheritage.nl", "myheritage.de"],
+      "name": "MyHeritage",
+      "policy_status": "human_only",
+      "why": "Commercial subscription platform; its terms prohibit automated extraction, use the website as a human.",
+      "terms": "https://www.myheritage.com/terms-and-conditions",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["findagrave.com"],
+      "name": "Find a Grave",
+      "policy_status": "human_only",
+      "why": "Cemetery memorial platform (Ancestry-owned); use the search interface interactively.",
+      "terms": "https://www.findagrave.com/terms-of-service",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["wikitree.com"],
+      "name": "WikiTree",
+      "policy_status": "human_only",
+      "why": "Collaborative tree website for human members; use the documented API host (api.wikitree.com) for machine queries.",
+      "terms": "https://www.wikitree.com/wiki/WikiTree:Terms_of_Service",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["api.wikitree.com"],
+      "name": "WikiTree API",
+      "policy_status": "allow",
+      "why": "Documented public API for WikiTree; ordinary public HTTP within rate limits and the API terms.",
+      "terms": "https://www.wikitree.com/wiki/WikiTree:API",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["api.europeana.eu"],
+      "name": "Europeana API",
+      "policy_status": "allow",
+      "why": "Documented public API for European cultural heritage aggregates; requires a public API key and respects the Europeana terms.",
+      "terms": "https://pro.europeana.eu/page/api",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["agatha.arch.be"],
+      "name": "Agatha (Belgian State Archives)",
+      "policy_status": "allow",
+      "why": "Public IIIF image server of the Belgian State Archives used by the stemma pilot connector; ordinary public HTTP within rate limits.",
+      "terms": "https://www.arch.be/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["archives.paris.fr"],
+      "name": "Archives de Paris",
+      "policy_status": "allow",
+      "why": "Paris municipal archives public portal; ordinary public HTTP within rate limits.",
+      "terms": "https://archives.paris.fr/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["memoiredeshommes.defense.gouv.fr"],
+      "name": "Mémoire des hommes (French Ministry of Defense)",
+      "policy_status": "allow",
+      "why": "Public French military-deaths database; ordinary public HTTP within rate limits.",
+      "terms": "https://www.memoiredeshommes.sga.defense.gouv.fr/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["recherche-archives.insee.fr", "deces.matchid.io"],
+      "name": "INSEE deaths / MatchID",
+      "policy_status": "allow",
+      "why": "The INSEE deaths file is public open data; the deces.matchid.io search API is a public interface over that open data. Respect rate limits and living-persons privacy.",
+      "terms": "https://www.data.gouv.fr/fr/datasets/fichier-des-personnes-decedees/",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    },
+    {
+      "hosts": ["wikidata.org", "wikipedia.org", "wikimedia.org"],
+      "name": "Wikimedia projects",
+      "policy_status": "allow",
+      "why": "Public Wikimedia APIs and sites under their user-agent and rate-limit policies.",
+      "terms": "https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use",
+      "read": "2026-12-29",
+      "by": "stemma contributors"
+    }
+  ]
+}

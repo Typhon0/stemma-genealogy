@@ -20,6 +20,7 @@ from ._http import (
     header_value,
     inspectable_text,
 )
+from ._sanitize import sanitize_text
 
 
 class IIIFError(RuntimeError):
@@ -214,8 +215,16 @@ def _manifest_canvases(manifest: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 
 def _label(value: Any) -> str:
+    """Extract label text from a manifest node.
+
+    External string leaves are sanitized (invisible/bidi characters
+    stripped) because labels are external text metadata.  Identifiers
+    and URLs (canvas ids, image URLs) never pass through here and are
+    never altered; binary payloads are never sanitized either.
+    """
+
     if isinstance(value, str):
-        return value
+        return sanitize_text(value)["text"]
     if isinstance(value, Mapping):
         return " ".join(_label(item) for item in value.values())
     if isinstance(value, list):

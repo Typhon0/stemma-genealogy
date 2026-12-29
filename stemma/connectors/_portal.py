@@ -7,13 +7,16 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..archive_policy import classify_host
 from ..config import RepoGuard, StemmaConfig
 from ..hitl import HitlPauseError, get_active_pauses, record_pause
 from ..index_check import load_index_entries
 from ..source_integrity import SourceLocator, validate_image_file, write_bytes_noclobber
 from ..state_io import append_jsonl, now_iso, read_jsonl
 from ._http import MAX_IMAGE_BYTES, header_value
+from ._sanitize import sanitize_value
 from .iiif import HTTPResult, PublicAccessError, check_min_native_ratio, fetch_public
+from .refusals import classify_refusal
 
 
 class ConnectorError(RuntimeError):
@@ -131,6 +134,17 @@ def detect_hitl(
     reason = challenge_reason(page_info) if text_allowed else None
     if reason is None:
         reason = _waf_reason(page_info, headers, status)
+    # C1 refusal taxonomy: classify the response so the pause record carries
+    # an accurate ``refusal_kind``.  This deliberately NEVER widens the pause
+    # triggers above: callers and tests rely on ``detect_hitl`` returning
+    # False for out-of-scope payloads (e.g. JSON/binary Content-Types on
+    # interactive statuses), so classification only annotates pauses that
+    # the existing detectors already justify.
+    refusal_kind = classify_refusal(
+        status=status,
+        body=_page_text(page_info) if text_allowed else "",
+        headers=headers,
+    )
     if reason is None:
         return False
     cfg = _config(config)
@@ -150,6 +164,7 @@ def detect_hitl(
         f"Human intervention required for {portal}: {reason}; no automatic bypass will be attempted",
         config=cfg,
         state_dir=actual_state_dir,
+        refusal_kind=refusal_kind,
     )
     raise HitlPauseError(pause)
 
@@ -166,6 +181,57 @@ def public_iiif_allowed(config: Any, portal: str) -> bool:
         if key in settings:
             return bool(settings[key])
     return True
+
+
+def assert_host_allowed(
+    url: str,
+    *,
+    portal: str,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Enforce the curated host policy before any automated fetch.
+
+    ``human_only`` and ``locked`` hosts record (or reuse) a HITL pause
+    with ``reason="policy_human_only"`` and raise ``HitlPauseError``;
+    no automated fetch is attempted.  ``unknown`` hosts are allowed with
+    a non-blocking ``"warning": "policy_unknown"``; ``allow`` hosts
+    return the policy dict cleanly.
+    """
+
+    cfg = _config(config)
+    actual_state_dir = Path(state_dir).resolve() if state_dir else cfg.state_path
+    policy = classify_host(url, config=cfg, state_dir=actual_state_dir)
+    status = policy.get("policy_status")
+    if status in {"human_only", "locked"}:
+        host = str(policy.get("host") or url)
+        active = get_active_pauses(portal, config=cfg, state_dir=actual_state_dir)
+        existing = next(
+            (
+                pause
+                for pause in active
+                if pause.get("reason") == "policy_human_only" and pause.get("target") == host
+            ),
+            None,
+        )
+        if existing is not None:
+            raise HitlPauseError(existing)
+        pause = record_pause(
+            portal,
+            host,
+            url,
+            "policy_human_only",
+            (
+                f"Portal policy '{status}' for {host} ({policy.get('name') or 'unknown portal'}): "
+                f"human access only; no automated fetch will be attempted for {portal}"
+            ),
+            config=cfg,
+            state_dir=actual_state_dir,
+        )
+        raise HitlPauseError(pause)
+    if status == "unknown":
+        return {**policy, "warning": "policy_unknown"}
+    return policy
 
 
 def fetch_public_iiif(
@@ -189,6 +255,7 @@ def fetch_public_iiif(
     cfg = _config(config)
     if not public_iiif_allowed(cfg, portal):
         raise ConnectorError(f"Public IIIF is disabled for {portal} in stemma.yaml")
+    assert_host_allowed(url, portal=portal, config=cfg, state_dir=state_dir)
     try:
         return fetch_public(url, opener=opener, headers=headers, max_bytes=max_bytes)
     except PublicAccessError as exc:
@@ -216,6 +283,7 @@ def fetch_public_iiif(
             str(exc),
             config=cfg,
             state_dir=state_dir,
+            refusal_kind=classify_refusal(status=status),
         )
         raise HitlPauseError(pause)
 
@@ -403,12 +471,15 @@ def build_search_result(
 
     An ``unavailable`` search (blocked/401/403/429/503 or a HITL pause) is
     never ``verified_empty`` and never closable; only an ``indexed`` search
-    returning zero items earns ``verified_empty``.
+    returning zero items earns ``verified_empty``.  Returned item text is
+    external metadata, so string values are sanitized (invisible/bidi
+    characters stripped); binary payloads are never passed through the
+    sanitizer.
     """
 
     if search_capability not in SEARCH_CAPABILITIES:
         raise ConnectorError(f"search_capability must be one of {SEARCH_CAPABILITIES}, got {search_capability!r}")
-    items = list(results)
+    items, _, _ = sanitize_value(list(results))
     result: dict[str, Any] = {
         "portal": str(portal),
         "query": str(query),
@@ -469,9 +540,11 @@ def download_source(
             vision=cfg.vision,
             connectors=cfg.connectors,
             gedcom=cfg.gedcom,
+            registry=cfg.registry,
         )
     if not public_iiif_allowed(cfg, portal):
         raise ConnectorError(f"Public IIIF is disabled for {portal} in stemma.yaml")
+    assert_host_allowed(url, portal=portal, config=cfg, state_dir=state_dir)
     guard = RepoGuard(cfg)
     target = Path(destination)
     if not target.is_absolute():
@@ -517,6 +590,7 @@ def download_source(
             f"Portal returned HTTP {status}; human review is required before retrying",
             config=cfg,
             state_dir=state_dir,
+            refusal_kind=classify_refusal(status=status, body=snippet, headers=headers),
         )
         raise HitlPauseError(pause)
     if status != 200:
@@ -654,6 +728,7 @@ __all__ = [
     "ConnectorError",
     "PortalConnector",
     "SEARCH_CAPABILITIES",
+    "assert_host_allowed",
     "build_search_result",
     "challenge_reason",
     "detect_hitl",

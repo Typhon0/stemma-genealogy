@@ -42,8 +42,15 @@ def record_pause(
     *,
     config: Any = None,
     state_dir: str | Path | None = None,
+    refusal_kind: str | None = None,
+    suggested_links: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Append an active pause and return its stable identifier."""
+    """Append an active pause and return its stable identifier.
+
+    ``refusal_kind`` and ``suggested_links`` are optional C1 additions:
+    they are persisted on the JSONL record only when provided, so existing
+    history and callers keep their exact record shape.
+    """
 
     if not portal.strip() or not reason.strip():
         raise ValueError("portal and reason are required for a HITL pause")
@@ -58,6 +65,10 @@ def record_pause(
         "status": "active",
         "created_at": now_iso(),
     }
+    if refusal_kind is not None:
+        record["refusal_kind"] = refusal_kind
+    if suggested_links is not None:
+        record["suggested_links"] = suggested_links
     append_jsonl(_log_path(config, state_dir), record)
     return dict(record)
 

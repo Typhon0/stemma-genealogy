@@ -120,6 +120,7 @@ class StemmaConfig:
     vision: dict[str, Any] = field(default_factory=dict)
     connectors: dict[str, Any] = field(default_factory=dict)
     gedcom: dict[str, Any] = field(default_factory=dict)
+    registry: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
     config_file: Path | None = None
 
@@ -148,9 +149,11 @@ class StemmaConfig:
                 "min_delay_s": 1.5,
                 "user_agent": USER_AGENT,
                 "portals": {},
+                "policy_overrides": {},
             },
             self.connectors,
         )
+        self.registry = _merge({"require_positive_control": False}, self.registry)
         gedcom_input = dict(self.gedcom)
         biological = gedcom_input.pop("biological", {})
         if not isinstance(biological, Mapping):
@@ -211,6 +214,7 @@ class StemmaConfig:
             vision=raw.get("vision", {}) or {},
             connectors=raw.get("connectors", {}) or {},
             gedcom=raw.get("gedcom", {}) or {},
+            registry=raw.get("registry", {}) or {},
             raw=raw,
             config_file=config_file,
         )
@@ -232,6 +236,7 @@ class StemmaConfig:
             vision=loaded.get("vision", {}) or {},
             connectors=loaded.get("connectors", {}) or {},
             gedcom=loaded.get("gedcom", {}) or {},
+            registry=loaded.get("registry", {}) or {},
             raw=loaded,
             config_file=config_path,
         )

@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from ..config import USER_AGENT, StemmaConfig
 from ..source_integrity import write_bytes_noclobber
 from ._http import MAX_JSON_BYTES, assert_public_url, fetch_url
+from ._sanitize import sanitize_value
 from .iiif import HTTPResult, call_opener
 from .throttle import Throttle
 
@@ -200,7 +201,7 @@ class MatchidClient:
             results.extend(current)
             if len(current) < size:
                 break
-        return {
+        result = {
             "query": query,
             "page": page,
             "size": size,
@@ -211,6 +212,11 @@ class MatchidClient:
             "count": len(results),
             "living_persons_note": LIVING_PERSONS_NOTE,
         }
+        # Sanitize external text fields (names, places, strings in the
+        # parsed person/result dicts) while keeping every schema key
+        # intact; bytes and numeric scalars are left untouched.
+        sanitized, _, _ = sanitize_value(result)
+        return sanitized
 
     search_all = search
 
