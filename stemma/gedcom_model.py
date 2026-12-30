@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 
 from .dates import GedcomDate, age_range_days, date_bounds, parse_gedcom_date
+from .gedcom_redact import redact_gedcom
 
 _POINTER_TAGS = {
     "SOUR": "SOUR",
@@ -2094,6 +2095,7 @@ __all__ = [
     "query_document",
     "query_gedcom",
     "read_gedcom",
+    "redact_gedcom",
     "semantic_diff",
     "stats",
 ]

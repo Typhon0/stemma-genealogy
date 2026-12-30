@@ -9,10 +9,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import living
 from .arbitration import resolved_entries
 from .config import RepoGuard, RepoGuardError, StemmaConfig
 from .gedcom_model import GedcomDocument, lint_stale, parse_gedcom
@@ -89,14 +91,10 @@ def _content_scan_path(relative: Path) -> bool:
     return len(parts) >= 2 and parts[0] == "data" and parts[1] == "exports"
 
 
-def _scan_staged_content(raw: str, path: Path) -> list[dict[str, str]]:
+def _scan_staged_content(raw: str, text: str) -> list[dict[str, str]]:
     """Scan one staged file's text for JWT markers and absolute home paths."""
 
     findings: list[dict[str, str]] = []
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return findings
     if _JWT_MARKER_RE.search(text):
         findings.append({"code": "jwt_marker", "message": "Staged file contains a jwt_token marker", "path": raw})
     if _JWT_PATTERN_RE.search(text):
@@ -426,11 +424,84 @@ def _git_staged_paths(config: StemmaConfig) -> list[str]:
     return [line for line in completed.stdout.splitlines() if line]
 
 
-def audit_staged(config: Any, staged_paths: Iterable[str] | None = None) -> dict[str, Any]:
-    """Audit explicit staged paths and run relevant validators."""
+# Basenames that must never be committed: the plaintext living-person registry
+# and its allowlist (living-person scan adapted from ideas in the
+# ethical-genealogy-agent-kit project, MIT License, commit d4785f2).
+_LIVING_STATE_BASENAMES = frozenset({living.LIVING_FILE.casefold(), living.ALLOWLIST_FILE.casefold()})
+
+
+def _git_staged_blob(config: StemmaConfig, raw_path: str) -> bytes | None:
+    """Return the staged blob of *raw_path* via ``git show :<raw_path>``.
+
+    Reads the Git index, never the working tree, so a cleaned working tree
+    cannot hide staged content.  Returns ``None`` when the blob is unreadable.
+    """
+
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(config.root), "show", f":{raw_path}"],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _staged_content_reader(
+    config: StemmaConfig,
+    staged_paths: Iterable[str] | None,
+    blob_reader: Callable[[str], bytes | None] | None,
+) -> Callable[[str], bytes | None]:
+    """Return a ``raw_path -> bytes | None`` reader for staged content.
+
+    - *blob_reader* (unit tests) wins when provided.
+    - Explicit *staged_paths* without a reader read ``config.root / raw``.
+    - ``staged_paths=None`` (real Git index) ALWAYS reads the staged blob.
+    """
+
+    if blob_reader is not None:
+        return lambda raw: blob_reader(raw)
+    if staged_paths is not None:
+
+        def read_worktree(raw: str) -> bytes | None:
+            path = config.root / raw
+            try:
+                return path.read_bytes() if path.is_file() else None
+            except OSError:
+                return None
+
+        return read_worktree
+    return lambda raw: _git_staged_blob(config, raw)
+
+
+def audit_staged(
+    config: Any,
+    staged_paths: Iterable[str] | None = None,
+    *,
+    blob_reader: Callable[[str], bytes | None] | None = None,
+) -> dict[str, Any]:
+    """Audit explicit staged paths (or the real Git index) and run validators.
+
+    Content is read through *blob_reader* when given (unit tests), from the
+    working tree for explicit *staged_paths*, and always from the staged Git
+    blob when *staged_paths* is ``None`` — the working tree is never trusted
+    for content in that mode.
+
+    When ``state/living_people.json`` exists and is non-empty, every staged
+    path name (binary files included) and every UTF-8 text blob is scanned
+    for living people's names; only ``tests/`` is skipped (``docs/`` is
+    scanned).  Unexempted matches are blocking ``living_person_match`` errors
+    keyed by ``(path, snippet_hash)`` against ``state/living_allowlist.json``.
+    """
 
     cfg = _config(config)
     paths = list(staged_paths) if staged_paths is not None else _git_staged_paths(cfg)
+    read_content = _staged_content_reader(cfg, staged_paths, blob_reader)
+    from_blob = blob_reader is not None or staged_paths is None
     blocked: list[dict[str, str]] = []
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, str]] = []
@@ -449,19 +520,29 @@ def audit_staged(config: Any, staged_paths: Iterable[str] | None = None) -> dict
         if path.name.endswith(".part"):
             blocked.append({"path": raw, "reason": "partial_file"})
             continue
+        if path.name.casefold() in _LIVING_STATE_BASENAMES:
+            blocked.append({"path": raw, "reason": "living_state_file"})
+            continue
         clean_paths.append(path.as_posix())
+
+    living_entries = living.load_living_list(config=cfg)
+    allowlist = living.load_allowlist(config=cfg) if living_entries else None
+
     gedcom_reports: dict[str, Any] = {}
     index_reports: dict[str, Any] = {}
+    contents: dict[str, bytes | None] = {}
     for raw in clean_paths:
-        path = cfg.root / raw
-        if not path.is_file():
+        data = read_content(raw)
+        contents[raw] = data
+        if data is None:
             errors.append({"code": "missing_staged_file", "message": f"Staged file is missing: {raw}", "path": raw})
             continue
+        path = cfg.root / raw
         if _content_scan_path(Path(raw)):
-            errors.extend(_scan_staged_content(raw, path))
-        if path.suffix.lower() in {".ged", ".gedcom"} and path.is_file():
+            errors.extend(_scan_staged_content(raw, data.decode("utf-8", errors="replace")))
+        if path.suffix.lower() in {".ged", ".gedcom"}:
             document = parse_gedcom(
-                path,
+                data,
                 enforce_lf=bool(cfg.gedcom.get("enforce_lf", True)),
                 forbid_bom=bool(cfg.gedcom.get("forbid_bom", True)),
             )
@@ -473,16 +554,61 @@ def audit_staged(config: Any, staged_paths: Iterable[str] | None = None) -> dict
             index_relative = path.resolve().relative_to(cfg.index_path.parent.resolve())
         except ValueError:
             index_relative = None
-        if path.name == "INDEX.yaml" and index_relative is not None and path.is_file():
+        if path.name == "INDEX.yaml" and index_relative is not None:
             tombstones = cfg.state_path / "src_tombstones.jsonl"
-            report = check_index(
-                path,
-                sources_root=cfg.sources_path,
-                tombstones_path=tombstones if tombstones.exists() else None,
-            )
+            tombstones_path = tombstones if tombstones.exists() else None
+            if from_blob:
+                # check_index needs a real file: materialize the staged blob
+                # in a temporary mirror rather than trusting the working tree.
+                with tempfile.TemporaryDirectory(prefix="stemma_audit_") as mirror_root:
+                    mirror = Path(mirror_root) / raw
+                    mirror.parent.mkdir(parents=True, exist_ok=True)
+                    mirror.write_bytes(data)
+                    report = check_index(mirror, sources_root=cfg.sources_path, tombstones_path=tombstones_path)
+            else:
+                report = check_index(path, sources_root=cfg.sources_path, tombstones_path=tombstones_path)
             index_reports[raw] = dict(report)
             if not report.valid:
                 errors.extend({"path": raw, **error} for error in report.errors)
+
+    if living_entries:
+        # Only tests/ is exempt from the living-person scan; docs/ is scanned.
+        scannable = [raw for raw in clean_paths if Path(raw).parts[:1] != ("tests",)]
+        remedy = (
+            "Remove the living person's name from the staged file, or record a confirmed "
+            "false positive with: stemma living allow <path> <snippet_hash> <masked_match> <reason>"
+        )
+        for match in living.scan_path_names(scannable, living_entries, allowlist=allowlist):
+            errors.append(
+                {
+                    "code": "living_person_match",
+                    "message": f"Staged path name matches a living person ({match['masked_match']})",
+                    "path": match["path"],
+                    "masked_match": match["masked_match"],
+                    "snippet_hash": match["snippet_hash"],
+                    "remedy": remedy,
+                }
+            )
+        for raw in scannable:
+            data = contents.get(raw)
+            if data is None or b"\x00" in data:
+                continue
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            for match in living.scan_content(raw, text, living_entries, allowlist=allowlist):
+                errors.append(
+                    {
+                        "code": "living_person_match",
+                        "message": f"Staged content matches a living person ({match['masked_match']})",
+                        "path": raw,
+                        "masked_match": match["masked_match"],
+                        "snippet_hash": match["snippet_hash"],
+                        "remedy": remedy,
+                    }
+                )
+
     if any(Path(path).suffix.lower() in {".ged", ".gedcom"} for path in clean_paths):
         journal = _relative(cfg.journal_path, cfg.root)
         if journal not in clean_paths:
