@@ -153,6 +153,89 @@ def resolve_upscale(
     return policy.factor(width, height, requested)
 
 
+def _manuscript_irongall(image: Any) -> Any:
+    """Flat-field an iron-gall manuscript scan (Beer-Lambert, per channel).
+
+    Sequence: (1) RGB uint8 array at the exact ``(height, width)``, then BGR
+    for OpenCV; (2) dark outer scanner borders connected to the image edges
+    are masked via ``cv2.floodFill`` seeded at edge pixels with luminance
+    < 45, keeping a copy of the original grayscale for verbatim restore;
+    (3) the local background is estimated independently per channel, with
+    masked border pixels replaced by the interior median (so dark borders
+    never bleed into the estimate), then morphological closing + a large
+    Gaussian blur whose odd kernel scales with the image size;
+    (4) each channel is divided by its own background
+    (``I'_c = clip(I_c / max(BG_c, 1.0), 0, 1.25)``), so yellowed paper
+    becomes neutral white while rusty iron-gall ink keeps maximum absorption
+    in the blue channel; (5) only then are the channels combined into a
+    blue-weighted luminance; (6) gentle CLAHE; (7) masked border pixels are
+    restored verbatim so no white halo appears at book bindings; (8) the
+    result returns to PIL at the exact same width and height.
+
+    ``cv2`` and ``numpy`` are imported lazily inside this helper only; when
+    either is missing, :class:`ImagingError` points at the ``stemma[vision]``
+    extra.  There is deliberately no Pillow fallback for this preset.
+    """
+
+    try:
+        import cv2
+        import numpy as np
+    except ImportError as exc:
+        raise ImagingError("Install stemma[vision] to use manuscript_irongall") from exc
+    from PIL import Image
+
+    rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    height, width = rgb.shape[:2]
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+    # Dark outer borders connected to the image edges (scanner frame, binding
+    # shadow); interior dark ink is never connected to an edge seed.
+    luminance = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    dark = np.where(luminance < 45, 255, 0).astype(np.uint8)
+    flood_mask = np.zeros((height + 2, width + 2), np.uint8)
+    flags = cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (2 << 8)
+    seeds = (
+        [(x, 0) for x in range(width) if dark[0, x]]
+        + [(x, height - 1) for x in range(width) if dark[height - 1, x]]
+        + [(0, y) for y in range(height) if dark[y, 0]]
+        + [(width - 1, y) for y in range(height) if dark[y, width - 1]]
+    )
+    for seed_x, seed_y in seeds:
+        if flood_mask[seed_y + 1, seed_x + 1] == 0:
+            cv2.floodFill(dark, flood_mask, (seed_x, seed_y), 0, loDiff=0, upDiff=0, flags=flags)
+    border_mask = flood_mask[1:-1, 1:-1] == 2
+    original_gray = np.asarray(image.convert("L"), dtype=np.uint8)
+
+    kernel_size = max(21, min(201, (min(height, width) // 12) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    backgrounds = []
+    for channel_index in range(3):
+        channel = bgr[:, :, channel_index]
+        interior = channel[~border_mask]
+        median = float(np.median(interior)) if interior.size else float(np.median(channel))
+        filled = channel.copy()
+        filled[border_mask] = median
+        closed = cv2.morphologyEx(filled, cv2.MORPH_CLOSE, kernel)
+        backgrounds.append(cv2.GaussianBlur(closed, (kernel_size, kernel_size), 0))
+
+    ratios = []
+    for channel_index in range(3):
+        channel = bgr[:, :, channel_index].astype(np.float32)
+        background = backgrounds[channel_index].astype(np.float32)
+        ratios.append(np.clip(channel / np.maximum(background, 1.0), 0.0, 1.25))
+    blue_ratio, green_ratio, red_ratio = ratios
+
+    gray = np.clip(
+        (0.15 * red_ratio + 0.35 * green_ratio + 0.50 * blue_ratio) * 255.0, 0, 255
+    ).astype(np.uint8)
+    gray = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8)).apply(gray)
+
+    # Verbatim border restore: the scanner frame stays exactly as dark as the
+    # original scan, so no white halo appears at book bindings.
+    gray[border_mask] = original_gray[border_mask]
+    return Image.fromarray(gray, mode="L")
+
+
 def prepare_image(
     image: Any,
     *,
@@ -160,15 +243,22 @@ def prepare_image(
     upscale: float | int | None = None,
     policy: UpscalePolicy = DEFAULT_UPSCALE_POLICY,
 ) -> tuple[Any, float]:
-    """Apply a named preprocessing preset and the shared upscale policy."""
+    """Apply a named preprocessing preset and the shared upscale policy.
 
-    if preset not in {"paleo_auto", "high_contrast", "raw_crop"}:
+    Presets: ``paleo_auto``, ``high_contrast``, ``raw_crop``, and
+    ``manuscript_irongall`` (per-channel Beer-Lambert flat-fielding for
+    iron-gall ink on yellowed paper; requires the ``stemma[vision]`` extra).
+    """
+
+    if preset not in {"paleo_auto", "high_contrast", "raw_crop", "manuscript_irongall"}:
         raise ImagingError(f"Unknown preprocessing preset: {preset}")
     Image = _image_module()
     from PIL import ImageEnhance, ImageFilter, ImageOps
 
     factor = resolve_upscale(image.width, image.height, upscale, policy=policy)
     result = image
+    if preset == "manuscript_irongall":
+        result = _manuscript_irongall(result)
     if preset in {"paleo_auto", "high_contrast"}:
         result = ImageOps.grayscale(result)
         if preset == "paleo_auto":

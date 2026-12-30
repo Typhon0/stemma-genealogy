@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -359,3 +360,97 @@ def test_mcp_enhance_crop_default_symmetric_padding(config, image_file: Path, mo
     full = server.enhance_crop(str(staged), None, output_path=str(config.crops_path / "mcp_full.png"))
     assert full["is_act_crop"] is False
     assert full["crop_rect"] == {"x": 0, "y": 0, "w": 240, "h": 160}
+
+
+# ---------------------------------------------------------------------------
+# v0.2: manuscript_irongall preset (per-channel Beer-Lambert flat-fielding).
+# ---------------------------------------------------------------------------
+
+
+def _yellowed_irongall_page(width: int = 480, height: int = 360, border: int = 24):
+    """Synthetic yellowed page: dark scanner frame, aging gradient, iron-gall ink."""
+
+    Image = pytest.importorskip("PIL.Image")
+    np = pytest.importorskip("numpy")
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    gradient = (xx / width) * 0.25 + (yy / height) * 0.15
+    pixels = np.zeros((height, width, 3), np.uint8)
+    pixels[:, :, 0] = np.clip(235 - 20 * gradient, 0, 255).astype(np.uint8)
+    pixels[:, :, 1] = np.clip(215 - 35 * gradient, 0, 255).astype(np.uint8)
+    pixels[:, :, 2] = np.clip(165 - 60 * gradient, 0, 255).astype(np.uint8)
+    ink = np.zeros((height, width), bool)
+    for row in range(60, height - 60, 40):
+        ink[row : row + 4, 60 : width - 60] = True
+    pixels[ink] = (110, 85, 40)  # rusty iron-gall ink: strong blue absorption
+    pixels[:border] = 15
+    pixels[height - border :] = 15
+    pixels[:, :border] = 15
+    pixels[:, width - border :] = 15
+    return Image.fromarray(pixels, "RGB"), ink, border
+
+
+def test_manuscript_irongall_preserves_exact_dimensions_and_aspect() -> None:
+    pytest.importorskip("cv2")
+    image, _, _ = _yellowed_irongall_page()
+    result, factor = prepare_image(image, preset="manuscript_irongall", upscale=1)
+    assert factor == 1
+    assert result.size == image.size
+    assert result.mode == "L"
+    # Aspect ratio strictly identical when upscale=1.
+    assert result.size[0] * image.size[1] == result.size[1] * image.size[0]
+    # The shared upscale policy still applies after the preset.
+    upscaled, upscale_factor = prepare_image(image, preset="manuscript_irongall", upscale=2)
+    assert upscale_factor == 2
+    assert upscaled.size == (image.size[0] * 2, image.size[1] * 2)
+
+
+def test_manuscript_irongall_neutralizes_paper_and_keeps_ink_legible() -> None:
+    pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    image, ink, border = _yellowed_irongall_page()
+    result, _ = prepare_image(image, preset="manuscript_irongall", upscale=1)
+    processed = np.asarray(result, dtype=np.float32)
+    raw = np.asarray(image.convert("L"), dtype=np.float32)
+    interior = np.zeros(ink.shape, bool)
+    interior[border:-border, border:-border] = True
+    ink_mask = ink & interior
+    paper_mask = ~ink & interior
+    raw_contrast = (raw[paper_mask].mean() - raw[ink_mask].mean()) / raw[paper_mask].mean()
+    new_contrast = (processed[paper_mask].mean() - processed[ink_mask].mean()) / processed[paper_mask].mean()
+    # Yellowed paper is neutralized towards white...
+    assert processed[paper_mask].mean() > raw[paper_mask].mean()
+    # ...and ink contrast improves over the raw yellowed paper.
+    assert new_contrast > raw_contrast
+    # Ink remains clearly darker than paper (legible).
+    assert processed[ink_mask].mean() < processed[paper_mask].mean() - 40
+
+
+def test_manuscript_irongall_keeps_dark_scanner_border_without_white_halo() -> None:
+    pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    image, _, border = _yellowed_irongall_page()
+    result, _ = prepare_image(image, preset="manuscript_irongall", upscale=1)
+    processed = np.asarray(result)
+    original_gray = np.asarray(image.convert("L"))
+    # Masked border pixels are restored verbatim from the original luminance.
+    assert np.array_equal(processed[:border, :], original_gray[:border, :])
+    assert np.array_equal(processed[:, :border], original_gray[:, :border])
+    assert np.array_equal(processed[-border:, :], original_gray[-border:, :])
+    assert np.array_equal(processed[:, -border:], original_gray[:, -border:])
+    # The border stays dark: no white halo at the book binding.
+    assert processed[:border, :].mean() < 45
+
+
+def test_manuscript_irongall_requires_cv2(monkeypatch: pytest.MonkeyPatch) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    # Importing stemma and stemma.imaging succeeds without cv2.
+    import stemma  # noqa: F401
+    import stemma.imaging as imaging_module
+
+    image = Image.new("RGB", (60, 40), "white")
+    with pytest.raises(ImagingError, match=r"stemma\[vision\]"):
+        imaging_module.prepare_image(image, preset="manuscript_irongall", upscale=1)
+    # The other presets are unaffected by the missing cv2.
+    result, _ = imaging_module.prepare_image(image, preset="paleo_auto", upscale=1)
+    assert result.size == (60, 40)

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from urllib.error import HTTPError
 
 from ..config import USER_AGENT
@@ -539,11 +540,90 @@ def check_min_native_ratio(
 # Explicit public-helper alias used by pilot connectors.
 fetch_public_200 = fetch_public
 
+
+def _validate_percent_box(box_xywh_percent: Any) -> tuple[float, float, float, float]:
+    """Validate an ``(x, y, w, h)`` percent box and return it as finite floats."""
+
+    if isinstance(box_xywh_percent, Mapping):
+        missing = [key for key in ("x", "y", "w", "h") if key not in box_xywh_percent]
+        if missing:
+            raise ValueError(f"box_xywh_percent mapping is missing keys: {', '.join(missing)}")
+        values = [box_xywh_percent[key] for key in ("x", "y", "w", "h")]
+    elif isinstance(box_xywh_percent, Sequence) and not isinstance(box_xywh_percent, (str, bytes)):
+        values = list(box_xywh_percent)
+    else:
+        raise ValueError("box_xywh_percent must be a sequence of 4 floats or a mapping with x/y/w/h keys")
+    if len(values) != 4:
+        raise ValueError("box_xywh_percent must contain exactly 4 values (x, y, w, h)")
+    try:
+        x, y, w, h = (float(value) for value in values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("box_xywh_percent values must be numbers") from exc
+    if not all(math.isfinite(value) for value in (x, y, w, h)):
+        raise ValueError("box_xywh_percent values must be finite")
+    if not (0.0 <= x <= 100.0 and 0.0 <= y <= 100.0 and 0.0 < w <= 100.0 and 0.0 < h <= 100.0):
+        raise ValueError(f"box_xywh_percent out of bounds: {(x, y, w, h)}")
+    if x + w > 100.01 or y + h > 100.01:
+        raise ValueError(f"box_xywh_percent exceeds the image bounds: {(x, y, w, h)}")
+    # ``+ 0.0`` normalizes negative zero so formatting never yields "-0.00".
+    return (x + 0.0, y + 0.0, w + 0.0, h + 0.0)
+
+
+def build_word_annotation(
+    iiif_image_service_url: str,
+    box_xywh_percent: Sequence[float] | Mapping[str, float],
+    reading: str,
+    *,
+    status: str = "tentative",
+    source_sha256: str | None = None,
+    crop_sha256: str | None = None,
+    entry_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a W3C Web Annotation for one word region on a IIIF Image API 3 service.
+
+    Pure helper: it performs zero network requests.  ``box_xywh_percent`` is
+    an ``(x, y, w, h)`` sequence or a mapping with ``x``/``y``/``w``/``h``
+    keys, expressed in percent of the full image; values must be finite and
+    lie within the image bounds (``x + w <= 100.01``, ``y + h <= 100.01``)
+    and are formatted to two decimal places.  The returned dict follows the
+    W3C Web Annotation Data Model with a ``FragmentSelector`` target, plus
+    the IIIF region URL and optional provenance hashes.
+    """
+
+    service_url = str(iiif_image_service_url).rstrip("/")
+    x, y, w, h = _validate_percent_box(box_xywh_percent)
+    formatted = f"{x:.2f},{y:.2f},{w:.2f},{h:.2f}"
+    annotation: dict[str, Any] = {
+        "@context": "http://www.w3.org/ns/anno.jsonld",
+        "type": "Annotation",
+        "motivation": "commenting",
+        "body": {"type": "TextualBody", "value": str(reading), "format": "text/plain"},
+        "target": {
+            "source": service_url,
+            "selector": {
+                "type": "FragmentSelector",
+                "conformsTo": "http://www.w3.org/TR/media-frags/",
+                "value": f"xywh=percent:{formatted}",
+            },
+        },
+        "region_url": f"{service_url}/pct:{formatted}/max/0/default.jpg",
+        "status": str(status),
+    }
+    if source_sha256 is not None:
+        annotation["source_sha256"] = str(source_sha256)
+    if crop_sha256 is not None:
+        annotation["crop_sha256"] = str(crop_sha256)
+    if entry_id is not None:
+        annotation["entry_id"] = str(entry_id)
+    return annotation
+
+
 __all__ = [
     "AmbiguousCanvasError",
     "HTTPResult",
     "IIIFError",
     "PublicAccessError",
+    "build_word_annotation",
     "check_min_native_ratio",
     "fetch_public",
     "fetch_public_200",
