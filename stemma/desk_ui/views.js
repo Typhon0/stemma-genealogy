@@ -1,8 +1,8 @@
 // views.js — renders the 3 desk tabs. All DOM via dom.js el() (zero unsafe HTML sinks).
 
-import { el, clear, badge, field, textInput, textArea, button, safeHttpsUrl, safeRelativeUrl } from "./dom.js";
+import { el, clear, badge, field, textInput, textArea, button, safeHttpsUrl, safeRelativeUrl, copyText } from "./dom.js";
 import { t } from "./i18n.js";
-import { postJson, uploadFile, getHandoff } from "./api.js";
+import { postJson, uploadFile, getHandoff, applyPhase2Plan } from "./api.js";
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -68,11 +68,11 @@ function attachmentList(item, onChanged) {
         ),
         button(
           t("delete_file"),
-          async () => {
-            // eslint-disable-next-line no-alert
-            if (!window.confirm(t("confirm_delete"))) return;
-            await postJson("delete-file", { attachment_id: att.id });
-            onChanged();
+          () => {
+            openConfirmModal(t("confirm_delete"), async () => {
+              await postJson("delete-file", { attachment_id: att.id });
+              onChanged();
+            });
           },
           { kind: "danger", small: true },
         ),
@@ -315,7 +315,8 @@ function hitlWorkbench(pause, onChanged, showToast) {
   );
 }
 
-function arbWorkbench(entry, onChanged, showToast) {
+function arbWorkbench(entry, onChanged, showToast, options) {
+  const opts = options || {};
   const entryId = entry.id || entry.entry_id;
   const isWordCrop = entry.kind === "word_crop";
   const readings = Array.isArray(entry.readings) ? entry.readings : [];
@@ -346,6 +347,19 @@ function arbWorkbench(entry, onChanged, showToast) {
       )
     : null;
 
+  // Element refs handed to the lazy-loaded canvas studio (blind reading mode
+  // hides/masks these; the studio never re-renders them itself).
+  const readingsHeading = el("h3", { text: t("competing_readings") });
+  const readingsList = el(
+    "ul",
+    { class: "reading-list arb-readings" },
+    readings.map((reading) =>
+      el("li", { text: typeof reading === "string" ? reading : reading.text || JSON.stringify(reading) }),
+    ),
+  );
+  const lineTextSpan = el("span", { class: "arb-line-text", text: entry.line_text || "" });
+  const studioHost = el("div", { class: "canvas-studio-host" });
+
   const children = [
     el(
       "div",
@@ -362,20 +376,15 @@ function arbWorkbench(entry, onChanged, showToast) {
       { class: "kv-table" },
       el("tr", {}, el("th", { text: t("decision") }), el("td", { text: entry.field || "" })),
     ),
-    el("h3", { text: t("competing_readings") }),
-    el(
-      "ul",
-      { class: "reading-list" },
-      readings.map((reading) =>
-        el("li", { text: typeof reading === "string" ? reading : reading.text || JSON.stringify(reading) }),
-      ),
-    ),
-    entry.line_text ? el("p", {}, el("strong", { text: `${t("line_text")}: ` }), entry.line_text) : null,
+    readingsHeading,
+    readingsList,
+    entry.line_text ? el("p", {}, el("strong", { text: `${t("line_text")}: ` }), lineTextSpan) : null,
     entry.gedcom_consequence
       ? el("p", {}, el("strong", { text: `${t("gedcom_consequence")}: ` }), entry.gedcom_consequence)
       : null,
     thumbs.length > 0 ? el("div", { class: "crop-thumbs" }, thumbs) : null,
     scanLink,
+    studioHost,
     el("h3", { text: t("resolve_arb") }),
     field(t("decision_label"), decisionInput, { required: true }),
     field(t("reference"), referenceInput, { required: true }),
@@ -423,7 +432,27 @@ function arbWorkbench(entry, onChanged, showToast) {
     ),
   );
 
-  return el("div", { class: "card" }, children);
+  const card = el("div", { class: "card" }, children);
+
+  // Lazy-load the paleography studio only for arbitration cards; a failure
+  // (offline, older browser) degrades to a plain note, never a broken card.
+  import("./canvas.js")
+    .then((mod) => {
+      mod.mountCanvasStudio(studioHost, entry, {
+        allArbs: Array.isArray(opts.allArbs) ? opts.allArbs : [],
+        onSelectArb: typeof opts.onSelectArb === "function" ? opts.onSelectArb : null,
+        readingsEl: readingsList,
+        readingsHeading,
+        lineTextEl: entry.line_text ? lineTextSpan : null,
+        decisionInput,
+      });
+    })
+    .catch(() => {
+      clear(studioHost);
+      studioHost.append(el("p", { class: "queue-card-meta", text: t("canvas_unavailable") }));
+    });
+
+  return card;
 }
 
 // ---------------------------------------------------------------------------
@@ -488,7 +517,7 @@ function searchWorkbench(item, onChanged, showToast) {
         class: "btn copy-btn",
         type: "button",
         onclick: async () => {
-          await navigator.clipboard.writeText(query.query_text || "");
+          await copyText(query.query_text || "");
           showToast(t("copied"));
         },
       },
@@ -691,12 +720,199 @@ export function openLeadModal(onCreated, onClose) {
 }
 
 // ---------------------------------------------------------------------------
+// Confirm modal (replaces native window.confirm)
+// ---------------------------------------------------------------------------
+
+export function openConfirmModal(message, onConfirm, onClose) {
+  const backdrop = document.getElementById("modal-backdrop");
+  const modal = document.getElementById("modal");
+
+  function close() {
+    backdrop.hidden = true;
+    clear(modal);
+    backdrop.onclick = null;
+    if (typeof onClose === "function") onClose();
+  }
+
+  clear(modal);
+  modal.append(
+    el("h2", { text: t("confirm_title") }),
+    el("p", { text: message }),
+    el(
+      "div",
+      { class: "btn-row" },
+      button(
+        t("confirm_ok"),
+        async () => {
+          close();
+          await onConfirm();
+        },
+        { kind: "danger" },
+      ),
+      button(t("confirm_cancel"), close),
+    ),
+  );
+  backdrop.hidden = false;
+  backdrop.onclick = (event) => {
+    if (event.target === backdrop) close();
+  };
+  return { close };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 card (Activity tab): staged modifications ready to apply
+// ---------------------------------------------------------------------------
+
+function livingStaleBadge(living) {
+  if (!living || !living.stale) return null;
+  const reason = t(`living_${living.reason}`) || living.reason || "?";
+  return badge(`${t("phase2_living_stale")}: ${reason}`, "parked");
+}
+
+function openPhase2ConfirmModal(plan, { onApplied, showToast } = {}) {
+  const backdrop = document.getElementById("modal-backdrop");
+  const modal = document.getElementById("modal");
+
+  function close() {
+    backdrop.hidden = true;
+    clear(modal);
+    backdrop.onclick = null;
+  }
+
+  const files = (Array.isArray(plan.files) ? plan.files : []).filter((file) => file.allowed !== false);
+  clear(modal);
+  modal.append(
+    el("h2", { text: t("phase2_confirm_title") }),
+    el("p", { text: t("phase2_confirm_message", { count: files.length }) }),
+    el(
+      "ul",
+      { class: "phase2-confirm-list" },
+      files.map((file) =>
+        el(
+          "li",
+          {},
+          el("code", { text: String(file.destination ?? "") }),
+          " ",
+          el("span", { class: "queue-card-meta", text: String(file.sha256 ?? "").slice(0, 12) }),
+        ),
+      ),
+    ),
+    el(
+      "div",
+      { class: "btn-row" },
+      button(
+        t("phase2_apply"),
+        async () => {
+          close();
+          try {
+            const result = await applyPhase2Plan(plan.plan_sha256);
+            showToast(t("phase2_applied", { count: result.files_count ?? 0 }));
+            if (typeof onApplied === "function") await onApplied(result);
+          } catch (error) {
+            showToast(`${t("error")}: ${error.message}`, { kind: "error" });
+          }
+        },
+        { kind: "danger" },
+      ),
+      button(
+        t("phase2_copy_plan"),
+        async () => {
+          await copyText("stemma phase2 plan");
+          showToast(t("copied"));
+        },
+        { small: true },
+      ),
+      button(t("confirm_cancel"), close),
+    ),
+  );
+  backdrop.hidden = false;
+  backdrop.onclick = (event) => {
+    if (event.target === backdrop) close();
+  };
+  return { close };
+}
+
+export function phase2Card(plan, { onRefresh, onApplied, showToast } = {}) {
+  const card = el("div", { class: "card phase2-card" });
+  card.append(
+    el(
+      "div",
+      { class: "phase2-head" },
+      el("h3", { text: t("phase2_title") }),
+      button(
+        t("refresh"),
+        async () => {
+          if (typeof onRefresh === "function") await onRefresh();
+        },
+        { small: true },
+      ),
+    ),
+  );
+  if (!plan) {
+    card.append(el("p", { class: "queue-card-meta", text: t("loading") }));
+    return card;
+  }
+  const readyCount = Number(plan.ready_count ?? 0);
+  const blockedCount = Number(plan.blocked_count ?? 0);
+  const badges = el(
+    "div",
+    { class: "phase2-badges" },
+    badge(`${t("phase2_ready")}: ${readyCount}`, "open"),
+    blockedCount > 0 ? badge(`${t("phase2_blocked")}: ${blockedCount}`, "hitl") : null,
+    livingStaleBadge(plan.living_status),
+  );
+  card.append(badges);
+  const warnings = Array.isArray(plan.warnings) ? plan.warnings : [];
+  if (warnings.length > 0) {
+    card.append(el("ul", { class: "phase2-warnings" }, warnings.map((warning) => el("li", { text: String(warning) }))));
+  }
+  const files = Array.isArray(plan.files) ? plan.files : [];
+  const blocked = files.filter((file) => file.allowed === false);
+  if (blocked.length > 0) {
+    card.append(
+      el(
+        "ul",
+        { class: "phase2-blockers" },
+        blocked.map((file) =>
+          el("li", { text: `${file.destination ?? "?"} — ${t("phase2_blocked_dest")}` }),
+        ),
+      ),
+    );
+  }
+  if (files.length === 0) {
+    card.append(el("p", { class: "queue-card-meta", text: t("phase2_no_changes") }));
+  }
+  const actions = el("div", { class: "btn-row" });
+  if (blockedCount > 0) {
+    actions.append(
+      button(
+        t("phase2_copy_plan"),
+        async () => {
+          await copyText("stemma phase2 plan");
+          showToast(t("copied"));
+        },
+        { small: true },
+      ),
+    );
+  }
+  actions.append(
+    button(
+      t("phase2_apply"),
+      () => openPhase2ConfirmModal(plan, { onApplied, showToast }),
+      { kind: "primary", small: true, disabled: !(readyCount > 0 && blockedCount === 0) },
+    ),
+  );
+  card.append(actions);
+  return card;
+}
+
+// ---------------------------------------------------------------------------
 // Handoff
 // ---------------------------------------------------------------------------
 
 export async function copyHandoff(showToast) {
   const view = await getHandoff();
-  await navigator.clipboard.writeText(view.text || "");
+  await copyText(view.text || "");
   showToast(t("handoff_copied"));
 }
 
@@ -704,7 +920,7 @@ export async function copyHandoff(showToast) {
 // Workbench dispatcher
 // ---------------------------------------------------------------------------
 
-export function renderWorkbench(entry, onChanged, showToast) {
+export function renderWorkbench(entry, onChanged, showToast, options) {
   const container = document.getElementById("workbench");
   clear(container);
   if (!entry) {
@@ -718,7 +934,7 @@ export function renderWorkbench(entry, onChanged, showToast) {
   if (kind === "hitl") {
     node = hitlWorkbench(item, onChanged, showToast);
   } else if (kind === "arb") {
-    node = arbWorkbench(item, onChanged, showToast);
+    node = arbWorkbench(item, onChanged, showToast, options);
   } else if (item.kind === "decision") {
     node = decisionWorkbench(item, onChanged, showToast);
   } else if (item.kind === "search") {

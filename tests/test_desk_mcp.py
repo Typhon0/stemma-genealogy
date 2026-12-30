@@ -21,7 +21,7 @@ def desk_config(config, monkeypatch: pytest.MonkeyPatch) -> StemmaConfig:
 def test_desk_tools_have_no_privileged_params() -> None:
     for function in (server.desk_enqueue, server.desk_inbox, server.desk_update):
         assert PRIVILEGED.isdisjoint(inspect.signature(function).parameters)
-    assert len(server.TOOL_FUNCTIONS) == 18
+    assert len(server.TOOL_FUNCTIONS) == 21
 
 
 def test_desk_enqueue_search_outreach_decision(desk_config) -> None:

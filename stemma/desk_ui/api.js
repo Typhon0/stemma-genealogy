@@ -40,6 +40,17 @@ export function getHandoff() {
   return request("GET", "/api/handoff");
 }
 
+export function getPhase2Plan() {
+  return request("GET", "/api/phase2-plan");
+}
+
+export function applyPhase2Plan(planSha256) {
+  return request("POST", "/api/phase2-apply", {
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ plan_sha256: planSha256 }),
+  });
+}
+
 export function postJson(action, payload) {
   return request("POST", `/api/${action}`, {
     headers: JSON_HEADERS,

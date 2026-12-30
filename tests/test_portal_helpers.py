@@ -480,10 +480,12 @@ def test_apply_phase2_reports_lint_stale_warnings_on_dry_run_and_apply(config, m
     assert applied["dry_run"] is False and applied["valid"] is True
     json.dumps(applied)  # strict: no default=str
     for warning in applied["warnings"]:
-        if warning["code"] == "stale_uncertainty_note":
+        if isinstance(warning, dict) and warning["code"] == "stale_uncertainty_note":
             assert isinstance(warning["line"], int)
     assert applied["applied"] == [str(config.gedcom_path)]
-    assert [warning["code"] for warning in applied["warnings"]] == dry_codes
+    # Lint-stale dict warnings are unchanged; the committed GEDCOM write may
+    # add plain-string living-refresh warnings (e.g. living_registry_missing).
+    assert [warning["code"] for warning in applied["warnings"] if isinstance(warning, dict)] == dry_codes
     assert config.gedcom_path.read_text(encoding="utf-8") == STALE_GEDCOM
 
 

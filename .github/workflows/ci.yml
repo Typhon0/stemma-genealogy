@@ -29,7 +29,7 @@ jobs:
           import glob, sys, tarfile, zipfile
           whl = glob.glob("/tmp/stemma-dist/*.whl")[0]
           sdist = glob.glob("/tmp/stemma-dist/*.tar.gz")[0]
-          expected = {"app.js", "api.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"}
+          expected = {"app.js", "api.js", "canvas.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"}
           whl_names = {n.split("/")[-1] for n in zipfile.ZipFile(whl).namelist() if "desk_ui/" in n}
           sdist_names = {n.split("/")[-1] for n in tarfile.open(sdist).getnames() if "desk_ui/" in n}
           missing_whl = expected - whl_names

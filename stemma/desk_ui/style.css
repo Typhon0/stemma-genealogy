@@ -112,6 +112,13 @@ body {
 }
 .skip-link:focus { left: 0; }
 
+/* Off-screen textarea for the plain-HTTP clipboard fallback (dom.js copyText). */
+.sr-copy {
+  position: fixed;
+  left: -9999px;
+  opacity: 0;
+}
+
 .stale-banner {
   background: var(--warn-soft);
   color: var(--warn);
@@ -515,6 +522,58 @@ body {
 
 .checkbox-field { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
 
+/* Paleography canvas studio (canvas.js, lazy-loaded on arbitration cards) */
+.canvas-studio-host:empty { display: none; }
+.canvas-studio-host h3 { margin: 14px 0 8px; }
+.canvas-viewer-wrap { position: relative; }
+.canvas-viewer {
+  display: block;
+  width: 100%;
+  height: 320px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: grab;
+  touch-action: none;
+}
+.canvas-viewer:active { cursor: grabbing; }
+.canvas-note { color: var(--warn); font-size: 12px; margin: 6px 0; }
+.canvas-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.canvas-controls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 8px 0; }
+.canvas-slider { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fg-muted); }
+.canvas-slider input[type="range"] { width: 130px; accent-color: var(--accent); }
+.canvas-value { font-family: var(--font-mono); font-size: 12px; min-width: 44px; display: inline-block; }
+.blind-panel {
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  margin: 8px 0;
+  background: var(--bg-raised);
+}
+.blind-panel .field { margin: 6px 0; }
+.blind-panel .field input[type="text"] {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+.canvas-pin-row { margin: 8px 0; }
+.canvas-pinned-title { font-size: 12px; color: var(--fg-muted); margin: 8px 0 4px; }
+.pinned-list { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0; }
+.pinned-card {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 4px;
+  background: var(--bg-raised);
+}
+.pinned-card canvas { display: block; border-radius: 4px; max-width: 140px; max-height: 140px; }
+.pinned-remove { position: absolute; top: 2px; right: 2px; padding: 0 6px; line-height: 1.4; }
+.sibling-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+
 .handoff-box {
   width: 100%;
   min-height: 200px;
@@ -527,6 +586,30 @@ body {
   padding: 12px;
   white-space: pre-wrap;
 }
+
+/* Phase 2 card (Activity tab) */
+.phase2-card { padding: 14px 16px; }
+.phase2-card h3 { margin: 0; }
+.phase2-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phase2-badges { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+.phase2-warnings,
+.phase2-blockers,
+.phase2-confirm-list {
+  margin: 8px 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.phase2-warnings li { color: var(--warn); }
+.phase2-blockers {
+  background: var(--danger-soft);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  padding: 8px 8px 8px 26px;
+  color: var(--danger);
+}
+.phase2-confirm-list code { font-family: var(--font-mono); font-size: 12px; color: var(--fg); }
+.phase2-confirm-list li { margin: 2px 0; }
 
 @media (max-width: 760px) {
   .layout { grid-template-columns: 1fr; height: auto; }

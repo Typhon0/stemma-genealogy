@@ -122,6 +122,7 @@ class StemmaConfig:
     gedcom: dict[str, Any] = field(default_factory=dict)
     registry: dict[str, Any] = field(default_factory=dict)
     desk: dict[str, Any] = field(default_factory=dict)
+    phase2: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
     config_file: Path | None = None
 
@@ -156,10 +157,19 @@ class StemmaConfig:
             self.connectors,
         )
         self.desk = _merge(
-            {"port": 8865, "lang": "fr", "max_upload_mb": 25, "keep_files_days": 30},
+            {
+                "port": 8865,
+                "lang": "fr",
+                "max_upload_mb": 25,
+                "keep_files_days": 30,
+                "host": "127.0.0.1",
+                "auth": "ticket",
+                "allowed_hosts": [],
+            },
             self.desk,
         )
         self.registry = _merge({"require_positive_control": False}, self.registry)
+        self.phase2 = _merge({"allow_mcp_apply": False}, self.phase2)
         gedcom_input = dict(self.gedcom)
         biological = gedcom_input.pop("biological", {})
         if not isinstance(biological, Mapping):
@@ -222,6 +232,7 @@ class StemmaConfig:
             gedcom=raw.get("gedcom", {}) or {},
             registry=raw.get("registry", {}) or {},
             desk=raw.get("desk", {}) or {},
+            phase2=raw.get("phase2", {}) or {},
             raw=raw,
             config_file=config_file,
         )
@@ -245,6 +256,7 @@ class StemmaConfig:
             gedcom=loaded.get("gedcom", {}) or {},
             registry=loaded.get("registry", {}) or {},
             desk=loaded.get("desk", {}) or {},
+            phase2=loaded.get("phase2", {}) or {},
             raw=loaded,
             config_file=config_path,
         )

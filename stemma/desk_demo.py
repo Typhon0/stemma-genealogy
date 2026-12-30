@@ -16,7 +16,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 __all__ = ["seed_demo", "run_demo", "DEMO_PREFIX"]
 
@@ -178,11 +178,19 @@ def seed_demo(state_dir: str | Path) -> dict[str, Any]:
     return summary
 
 
-def run_demo(*, port: int | None = None, open_browser: bool = True) -> dict[str, Any]:
+def run_demo(
+    *,
+    port: int | None = None,
+    host: str | None = None,
+    auth: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    open_browser: bool = True,
+) -> dict[str, Any]:
     """Seed a temp directory, start the desk server against it, clean up on exit.
 
     Blocks in the foreground (Ctrl+C to stop).  Returns the seed summary
-    after the server stops.
+    after the server stops.  ``host`` / ``auth`` / ``allowed_hosts`` are
+    forwarded to ``run_server`` (``None`` keeps the configured defaults).
     """
 
     from .desk_server import run_server
@@ -193,7 +201,15 @@ def run_demo(*, port: int | None = None, open_browser: bool = True) -> dict[str,
         print(f"Demo directory: {demo_dir}")
         print(f"Seeded: {len(summary['items'])} items, {len(summary['pauses'])} pauses, "
               f"{len(summary['arbitrations'])} arbitrations (synthetic data only)")
-        run_server(None, state_dir=demo_dir, port=port, open_browser=open_browser)
+        run_server(
+            None,
+            state_dir=demo_dir,
+            port=port,
+            host=host,
+            auth=auth,
+            allowed_hosts=allowed_hosts,
+            open_browser=open_browser,
+        )
         return summary
     finally:
         shutil.rmtree(demo_dir, ignore_errors=True)

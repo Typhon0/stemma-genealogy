@@ -262,3 +262,101 @@ def test_lang_toggle(page) -> None:
     assert initial_lang != new_lang
     stored = page_obj.evaluate("localStorage.getItem('desk.lang')")
     assert stored == new_lang
+
+
+def test_blind_reading_mode_word_crop(page, demo_server) -> None:
+    """Blind reading mode on the word_crop arbitration: readings hidden until
+    the researcher types an independent reading, Reveal copies it into the
+    decision input, and the resolution lands in arbitration.jsonl."""
+
+    page_obj, console_errors = page
+    _, _, state_dir = demo_server
+
+    # Open the word_crop arbitration card.
+    arb_card = page_obj.query_selector(".queue-card:has(.badge-arb)")
+    assert arb_card is not None, "No arbitration card found"
+    arb_card.click()
+    page_obj.wait_for_selector(".card:has(.badge-arb)", timeout=5000)
+
+    # The paleography studio is lazy-loaded: wait for its blind-mode checkbox.
+    page_obj.wait_for_selector('input[name="blind_mode"]', timeout=10000)
+
+    readings = page_obj.query_selector(".arb-readings")
+    assert readings is not None
+    assert readings.is_visible(), "Readings should be visible before blind mode"
+
+    # Activate blind reading mode: readings hidden, line-text token masked.
+    page_obj.check('input[name="blind_mode"]')
+    page_obj.wait_for_selector(".arb-readings", state="hidden", timeout=5000)
+    line_text = page_obj.query_selector(".arb-line-text")
+    assert line_text is not None
+    masked = line_text.text_content() or ""
+    assert "[?????]" in masked, f"Expected a masked token, got: {masked}"
+    assert "Martin" not in masked, f"Agent suggestion leaked while blind: {masked}"
+
+    # The preference persists in localStorage (a preference, not a secret).
+    assert page_obj.evaluate("localStorage.getItem('desk.blindMode')") == "1"
+
+    # Type an independent reading, then Reveal: copies into the decision input
+    # and unmasks the readings.
+    page_obj.fill('input[name="blind_reading"]', "Martin")
+    page_obj.click(".blind-panel .btn")
+    decision = page_obj.query_selector('input[name="decision"]')
+    assert decision is not None
+    assert decision.input_value() == "Martin"
+    page_obj.wait_for_selector(".arb-readings", state="visible", timeout=5000)
+
+    # Provide the required reference and submit the resolution.
+    page_obj.fill('input[name="reference"]', "Registre Commune-Test p.42 (synthétique)")
+    page_obj.click(".card .btn-primary")
+    page_obj.wait_for_selector(".toast", timeout=5000)
+
+    from stemma.state_io import read_jsonl
+
+    records = read_jsonl(state_dir / "arbitration.jsonl")
+    resolutions = [r for r in records if r.get("event") == "resolve"]
+    assert len(resolutions) == 1, "Expected exactly one arbitration resolution"
+    assert resolutions[0]["decision"] == "Martin"
+    assert resolutions[0]["reference"] == "Registre Commune-Test p.42 (synthétique)"
+    assert console_errors == [], f"Console errors: {console_errors}"
+
+
+def test_confirm_modal_replaces_native_confirm(page, demo_server) -> None:
+    """Attachment deletion uses the in-page modal (no native window.confirm)."""
+
+    page_obj, console_errors = page
+    _, _, state_dir = demo_server
+
+    # Seed an attachment on a search item, then reload so the board refetches.
+    import stemma.desk_store as store
+
+    items = store.list_items(state_dir=state_dir, kind="search")
+    assert items, "Expected a seeded search item"
+    target = items[0]
+    store.add_attachment(target["id"], "note.txt", b"synthetic attachment", state_dir=state_dir)
+
+    page_obj.reload(wait_until="domcontentloaded")
+    # Wait for the app boot (filter chips are rendered by renderAll), then switch tab.
+    page_obj.wait_for_selector("#filter-chips .chip", timeout=10000)
+    page_obj.click("#tab-searches")
+
+    # Open the queue card matching the seeded item id.
+    card = page_obj.wait_for_selector(
+        f'.queue-card:has(.queue-card-id:text-is("{target["id"]}"))', timeout=8000
+    )
+    assert card is not None, f"Queue card for {target['id']} not found"
+    card.click()
+    page_obj.wait_for_selector(".attachment-list", timeout=5000)
+
+    # Click delete -> the custom modal appears (backdrop + dialog).
+    page_obj.click(".attachment-list .btn-danger")
+    page_obj.wait_for_selector("#modal-backdrop:not([hidden])", timeout=5000)
+    modal_text = page_obj.text_content("#modal") or ""
+    assert "Supprimer" in modal_text or "Delete" in modal_text
+
+    # Cancel keeps the attachment; no native dialog was involved.
+    page_obj.click("#modal .btn-row .btn:not(.btn-danger)")
+    page_obj.wait_for_selector("#modal-backdrop[hidden]", state="attached", timeout=5000)
+    attachments = store.list_attachments(target["id"], state_dir=state_dir)
+    assert len(attachments) == 1
+    assert console_errors == [], f"Console errors: {console_errors}"

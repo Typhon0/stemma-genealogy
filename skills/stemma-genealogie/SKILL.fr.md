@@ -69,7 +69,13 @@ conjoint ou l’adresse, ou conservez un marqueur de doute explicite.
 `living from-tree --write` construit `state/living_people.json` (ne jamais le
 committer) ; `living scan` détecte les fuites dans les fichiers du dépôt et
 `audit-staged` bloque les blobs indexés contenant des noms de personnes
-vivantes. Les exemptions passent par `living allow <path> --snippet-hash ...
+vivantes. Les entrées manuelles (`living add` via le Desk, marquées
+`"source": "manual"`, ou historiques sans `xref`) sont préservées lors des
+rafraîchissements `from-tree --write` et priment sur les doublons issus de
+l’arbre. Après un `phase2 apply` commité sur le GEDCOM, le registre est
+rafraîchi automatiquement ; `state/living_people.meta.json` (empreinte du
+GEDCOM, zéro nom) permet à `living_status` de détecter la péremption sans
+re-hacher l’arbre. Les exemptions passent par `living allow <path> --snippet-hash ...
 --masked-match ... --reason ...` — ne mettez jamais de noms de personnes
 vivantes dans `--reason` ou `--masked-match` ; seuls les masque et raisons
 pré-validés sont stockés. Avant tout export, lancez `gedcom-redact`
@@ -80,10 +86,15 @@ qui exclut les sous-arbres `NAME` des défunts).
 ## Claims et honnêteté du registre
 
 Enregistrez les faits comme `claims` à sources événementielles (`claims add` /
-`add-source`) : chaque citation doit être une citation exacte multi-segments
+`add-source`, ou l’outil MCP `claims_record` avec `action=create|add_source|
+add_review` — jamais `set_status`, réservé à l’humain ; `add_review` force
+`kind="ai"` côté serveur et `text_path` est confiné à `sources/` et
+`staging/`) : chaque citation doit être une citation exacte multi-segments
 vérifiée contre la transcription confinée sur disque, et `refuted` est
 persistant — ne supprimez ni ne réécrivez jamais les événements antérieurs ;
-le journal `state/claims.jsonl` fait autorité. Une entrée de registre
+le journal `state/claims.jsonl` fait autorité. `claims_summary` avec
+`include_items=true` pagine les claims et masque les noms de personnes
+vivantes dans les énoncés. Une entrée de registre
 `verified_empty` exige un `positive_control` vérifiable (`query`, `matched`,
 `evidence_ref`) lorsque `registry.require_positive_control` est activé ;
 amorcez-en un avec `registry add --status positive_control` pour que les
@@ -104,8 +115,12 @@ Gardez budgets, registres, tombstones, arbitrages et historique HITL dans
 `state/`. Utilisez des écritures no-clobber et une corbeille récupérable.
 `pre-commit` est une hygiène seulement : il ne peut pas arrêter
 `git commit --no-verify`. La vraie autorité est `phase2 apply` avec hashes et
-validateurs vérifiés, suivie d’une validation humaine. N’utilisez jamais
-`git add -A` à la place de chemins explicites.
+validateurs vérifiés, suivie d’une validation humaine. Hors `STEMMA_PHASE=2`,
+`phase2 apply --no-dry-run` demande une confirmation interactive sur TTY ;
+le Desk web (`Appliquer dans l'arbre`) et l’outil MCP `phase2_apply`
+(opt-in `phase2.allow_mcp_apply: true`) vérifient tous deux le `plan_sha256`
+avant d’écrire. N’utilisez jamais `git add -A` à la place de chemins
+explicites.
 
 Exécutez `stemma gedcom-check`, `stemma index-check`, `uv run pytest` et
 `uv run ruff check .` avant le passage de relais.

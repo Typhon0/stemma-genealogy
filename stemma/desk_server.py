@@ -1,20 +1,26 @@
 """Human Desk V1 Lot 2: loopback HTTP/SSE server (pure stdlib).
 
-Binds **strictly** to ``127.0.0.1`` — never ``0.0.0.0`` or ``::``.  The
-browser talks to the desk through a single-page ES-module UI served from
-``stemma/desk_ui/``; the CLI controls the server through ``/internal/*``
-endpoints guarded by a control token that never appears in any browser
-request.  Authentication is a one-time 2-minute ticket exchanged for an
-HMAC-signed session cookie (12 h, in-memory key, never on disk).
+Binds to ``127.0.0.1`` by default — ``0.0.0.0`` / LAN binding is an explicit
+opt-in (``host`` / ``--lan``).  The browser talks to the desk through a
+single-page ES-module UI served from ``stemma/desk_ui/``; the CLI controls
+the server through ``/internal/*`` endpoints guarded by a control token that
+never appears in any browser request.  Authentication is a one-time 2-minute
+ticket exchanged for an HMAC-signed session cookie (12 h, in-memory key,
+never on disk), unless ``auth="none"`` is explicitly configured.
 
 Security model (defense in depth):
 
-- ``Host`` allowlist: strictly ``127.0.0.1:<port>`` — ``localhost`` and
-  every other host are refused with ``403``.
-- Browser ``POST /api/*`` requires a valid session cookie, an ``Origin``
-  header exactly matching ``http://127.0.0.1:<port>``, and ``X-Desk: 1``.
-- ``POST /internal/*`` requires no ``Origin`` header at all plus the
-  ``X-Desk-Control`` token (CLI-only, never browser-reachable).
+- ``Host`` allowlist: strictly ``127.0.0.1:<port>`` by default — ``localhost``
+  and every other host are refused with ``403``.  When bound to a non-loopback
+  address, loopback + RFC 1918 / CGNAT / ULA IP literals and explicitly
+  ``allowed_hosts`` names are accepted; arbitrary external domains stay
+  refused (DNS-rebinding protection).
+- Browser ``POST /api/*`` requires a valid session cookie (unless
+  ``auth="none"``), an ``Origin`` header exactly matching the request
+  ``Host``, and ``X-Desk: 1``.
+- ``POST /internal/*`` requires a loopback client address, Host exactly
+  ``127.0.0.1:<port>``, no ``Origin`` header at all, plus the
+  ``X-Desk-Control`` token (CLI-only, never browser- or LAN-reachable).
 - File routes (``/file/``, ``/arb-crop/``, ``/arb-scan/``) always send
   ``Content-Security-Policy: default-src 'none'; sandbox`` and force
   ``Content-Disposition: attachment`` unless the magic-byte MIME is a
@@ -28,9 +34,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -39,7 +47,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import StemmaConfig
@@ -67,7 +75,9 @@ SOCKET_TIMEOUT_S = 15.0
 MAX_UPLOAD_MB_DEFAULT = 25
 RUNTIME_FILE = "desk-runtime.json"
 
-_ASSET_ALLOWLIST = frozenset({"app.js", "api.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"})
+_ASSET_ALLOWLIST = frozenset(
+    {"app.js", "api.js", "canvas.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"}
+)
 _ASSET_MIME = {
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -81,6 +91,23 @@ _APP_CSP = (
 )
 _SANDBOX_CSP = "default-src 'none'; sandbox"
 _LOCKDOWN_CSP = "default-src 'none'; style-src 'self'"
+
+# Host literals trusted when the desk is deliberately bound to the LAN:
+# RFC 1918 private IPv4, Tailscale CGNAT (100.64.0.0/10), IPv4/IPv6 loopback
+# and IPv6 ULA (fc00::/7).  Arbitrary external domains stay rejected.
+_LAN_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "::1/128",
+        "fc00::/7",
+    )
+)
+_LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1"})
 
 _SECURITY_HEADERS = {
     "Content-Security-Policy": _APP_CSP,
@@ -135,6 +162,110 @@ def _desk_setting(config: Any, key: str, default: Any) -> Any:
     return default if value is None else value
 
 
+def _split_host_port(host_header: str) -> tuple[str, str] | None:
+    """Split a ``Host`` header into ``(hostname, port_text)``; ``None`` if malformed.
+
+    Brackets are stripped from IPv6 literals (``[::1]:8865`` -> ``("::1", "8865")``).
+    """
+
+    header = host_header.strip()
+    if not header:
+        return None
+    if header.startswith("["):
+        end = header.find("]")
+        if end <= 1:
+            return None
+        remainder = header[end + 1 :]
+        if not remainder.startswith(":"):
+            return None
+        return header[1:end], remainder[1:]
+    hostname, separator, port_text = header.rpartition(":")
+    if not separator or not hostname:
+        return None
+    return hostname, port_text
+
+
+def _is_allowed_host(host_header: str, *, port: int, bind_host: str, allowed_hosts: frozenset[str]) -> bool:
+    """Decide whether a ``Host`` header may reach the desk.
+
+    The header must carry the exact ``:<port>`` suffix and a non-empty
+    hostname.  Default strict mode (loopback bind, no extra hosts) only
+    accepts the exact ``127.0.0.1:<port>`` string.  Otherwise explicitly
+    allowed hostnames win, and a non-loopback bind additionally trusts
+    loopback names, the bind host itself, and private/CGNAT/ULA IP literals
+    — never arbitrary external domain names.
+    """
+
+    split = _split_host_port(host_header)
+    if split is None:
+        return False
+    hostname, port_text = split
+    if port_text != str(port):
+        return False
+    lowered = hostname.lower()
+    if bind_host == "127.0.0.1" and not allowed_hosts:
+        # Strict default: exact match only (preserves the original behavior).
+        return host_header == f"127.0.0.1:{port}"
+    if lowered in allowed_hosts:
+        return True
+    if lowered == "127.0.0.1":
+        return True
+    if bind_host != "127.0.0.1":
+        if lowered in ("localhost", "::1"):
+            return True
+        if bind_host != "0.0.0.0" and lowered == bind_host.lower():
+            return True
+        try:
+            ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            return False  # arbitrary external domain names stay rejected
+        return any(ip.version == network.version and ip in network for network in _LAN_NETWORKS)
+    return False
+
+
+def _detect_lan_ip() -> str | None:
+    """Best-effort primary LAN IPv4 of this host, without sending any packet.
+
+    A UDP ``connect()`` to TEST-NET-1 (192.0.2.1) only populates the routing
+    table entry; ``getsockname()`` then reveals the source address the OS
+    would use.  Returns ``None`` when no route exists.
+    """
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 80))
+            return str(probe.getsockname()[0])
+    except OSError:
+        return None
+
+
+def _display_host(bind_host: str) -> str:
+    """Host to show in browser URLs: the real LAN IP when bound to 0.0.0.0."""
+
+    if bind_host == "0.0.0.0":
+        return _detect_lan_ip() or "127.0.0.1"
+    return bind_host
+
+
+def _resolve_desk_access(
+    config: Any,
+    host: str | None,
+    auth: str | None,
+    allowed_hosts: Sequence[str] | None,
+) -> tuple[str, str, tuple[str, ...]]:
+    """Resolve bind host / auth mode / extra hosts: explicit -> config -> default."""
+
+    bind_host = str(host) if host else str(_desk_setting(config, "host", "127.0.0.1"))
+    resolved_auth = str(auth) if auth else str(_desk_setting(config, "auth", "ticket"))
+    if resolved_auth not in ("ticket", "none"):
+        raise ValueError(f"desk auth must be 'ticket' or 'none', got {resolved_auth!r}")
+    if allowed_hosts is None:
+        configured = _desk_setting(config, "allowed_hosts", [])
+        allowed_hosts = configured if isinstance(configured, (list, tuple)) else []
+    extra = tuple(str(item).strip() for item in allowed_hosts if str(item).strip())
+    return bind_host, resolved_auth, extra
+
+
 def code_mark() -> str:
     """SHA-256 prefix over the desk Python + ``desk_ui/`` files on disk."""
 
@@ -175,7 +306,7 @@ def _resolve_port(config: Any, port: int | None) -> int:
         return DEFAULT_PORT
 
 
-def _bind_port(config: Any, port: int | None) -> int:
+def _bind_port(config: Any, port: int | None, bind_host: str = "127.0.0.1") -> int:
     """Find a free port: configured, then +1..+19, then ephemeral (0)."""
 
     import socket as socket_module
@@ -188,7 +319,7 @@ def _bind_port(config: Any, port: int | None) -> int:
             break
         with socket_module.socket(socket_module.AF_INET, socket_module.SOCK_STREAM) as probe:
             try:
-                probe.bind(("127.0.0.1", candidate))
+                probe.bind((bind_host, candidate))
             except OSError:
                 continue
         return candidate
@@ -304,7 +435,13 @@ def _confined_read(path: Path, allowed_roots: tuple[Path, ...], max_bytes: int) 
 
 
 class DeskServer(ThreadingHTTPServer):
-    """Loopback-only ThreadingHTTPServer carrying all desk runtime state."""
+    """ThreadingHTTPServer carrying all desk runtime state.
+
+    Loopback-only by default; ``host`` / ``auth`` / ``allowed_hosts`` are the
+    explicit opt-in LAN controls (resolved from ``config.desk`` when not
+    passed).  ``None`` means "not explicitly passed" so configuration defaults
+    apply; the effective defaults remain ``127.0.0.1`` / ``ticket`` / ``()``.
+    """
 
     daemon_threads = True
     allow_reuse_address = True
@@ -316,10 +453,27 @@ class DeskServer(ThreadingHTTPServer):
         *,
         config: Any = None,
         state_dir: str | Path | None = None,
+        host: str | None = None,
+        auth: str | None = None,
+        allowed_hosts: Sequence[str] | None = None,
     ) -> None:
         super().__init__(server_address, handler_class)
         self.config = config
         self.state_dir = _state_dir(config, state_dir)
+        if host:
+            self.bind_host = str(host)
+        else:
+            configured_host = _desk_setting(config, "host", None)
+            # Fall back to the actually bound address when unconfigured.
+            self.bind_host = str(configured_host) if configured_host else str(server_address[0])
+        resolved_auth = str(auth) if auth else str(_desk_setting(config, "auth", "ticket"))
+        if resolved_auth not in ("ticket", "none"):
+            raise ValueError(f"desk auth must be 'ticket' or 'none', got {resolved_auth!r}")
+        self.auth = resolved_auth
+        if allowed_hosts is None:
+            configured_allowed = _desk_setting(config, "allowed_hosts", [])
+            allowed_hosts = configured_allowed if isinstance(configured_allowed, (list, tuple)) else []
+        self.allowed_hosts = frozenset(str(item).strip().lower() for item in allowed_hosts if str(item).strip())
         self.hmac_key = secrets.token_bytes(32)  # RAM only, never on disk
         self.control_token = secrets.token_urlsafe(32)
         self.started_at = now_iso()
@@ -332,6 +486,11 @@ class DeskServer(ThreadingHTTPServer):
         self.sse_condition = threading.Condition()
         self._sse_streams = 0
         self._sse_lock = threading.Lock()
+        # Lock-free stop request: the SIGTERM handler only sets
+        # ``_stop_requested``; ``service_actions()`` (serve_forever loop)
+        # performs the actual shutdown exactly once.
+        self._stop_requested = False
+        self._stop_dispatched = False
 
     # -- tickets -----------------------------------------------------------
 
@@ -393,6 +552,25 @@ class DeskServer(ThreadingHTTPServer):
     def notify_mutation(self) -> None:
         with self.sse_condition:
             self.sse_condition.notify_all()
+
+    def service_actions(self) -> None:
+        """Dispatch a pending lock-free stop request (called by serve_forever).
+
+        The SIGTERM handler only sets ``_stop_requested`` — no lock, no
+        ``Event.set()``, no ``Condition.notify_all()``, no thread spawn inside
+        the signal handler.  This method, running on the ``serve_forever``
+        poll loop, performs the shutdown exactly once: SSE streams are
+        released via ``shutdown_event`` + condition notify, and
+        ``shutdown()`` runs on a daemon thread (it must never run on the
+        ``serve_forever`` thread itself, or it would deadlock).
+        """
+
+        if self._stop_requested and not self._stop_dispatched:
+            self._stop_dispatched = True
+            self.shutdown_event.set()
+            with self.sse_condition:
+                self.sse_condition.notify_all()
+            threading.Thread(target=self.shutdown, daemon=True).start()
 
     def cross_process_stamp(self) -> dict[str, Any]:
         from . import desk_store
@@ -495,8 +673,13 @@ class DeskHandler(BaseHTTPRequestHandler):
     # -- auth ----------------------------------------------------------------
 
     def _host_ok(self) -> bool:
-        host = self.headers.get("Host", "")
-        return host == f"127.0.0.1:{self.desk.server_port}"
+        desk = self.desk
+        return _is_allowed_host(
+            self.headers.get("Host", ""),
+            port=desk.server_port,
+            bind_host=desk.bind_host,
+            allowed_hosts=desk.allowed_hosts,
+        )
 
     def _session_token(self) -> str | None:
         cookie_header = self.headers.get("Cookie", "")
@@ -508,6 +691,8 @@ class DeskHandler(BaseHTTPRequestHandler):
         return None
 
     def _session_ok(self) -> bool:
+        if self.desk.auth == "none":
+            return True
         return self.desk.validate_session(self._session_token())
 
     def _require_host(self) -> bool:
@@ -523,13 +708,19 @@ class DeskHandler(BaseHTTPRequestHandler):
         return True
 
     def _require_browser_post(self) -> bool:
-        """Session cookie + exact Origin + X-Desk: 1 for browser POSTs."""
+        """Session cookie (unless auth=none) + exact Origin + X-Desk: 1.
+
+        The Origin must exactly match ``http://<Host>`` of this same request;
+        ``_require_host()`` has already validated that Host against the
+        allowlist, so this stays strict on loopback and accepts valid LAN
+        origins such as ``http://192.168.1.42:<port>``.
+        """
 
         if not self._session_ok():
             self._send_error_json(401, "Authentication required")
             return False
         origin = self.headers.get("Origin", "")
-        expected = f"http://127.0.0.1:{self.desk.server_port}"
+        expected = f"http://{self.headers.get('Host', '')}"
         if origin != expected:
             self._send_error_json(403, "Forbidden origin")
             return False
@@ -539,9 +730,17 @@ class DeskHandler(BaseHTTPRequestHandler):
         return True
 
     def _require_control(self) -> bool:
-        """CLI-only: exact Host, NO Origin header, X-Desk-Control token."""
+        """CLI-only: loopback client, exact Host, NO Origin, X-Desk-Control token.
 
-        if not self._host_ok():
+        ``/internal/*`` stays strictly loopback-only even when the desk is
+        bound to the LAN: LAN devices can never mint tickets or shut down
+        the server.
+        """
+
+        if self.client_address[0] not in _LOOPBACK_CLIENTS:
+            self._send_error_json(403, "Forbidden client address")
+            return False
+        if self.headers.get("Host", "") != f"127.0.0.1:{self.desk.server_port}":
             self._send_error_json(403, "Forbidden host")
             return False
         if self.headers.get("Origin") is not None:
@@ -600,6 +799,8 @@ class DeskHandler(BaseHTTPRequestHandler):
             self._handle_api_sites()
         elif path == "/api/handoff":
             self._handle_api_handoff()
+        elif path == "/api/phase2-plan":
+            self._handle_api_phase2_plan()
         elif path == "/events":
             self._handle_events()
         elif path.startswith("/file/"):
@@ -627,6 +828,10 @@ class DeskHandler(BaseHTTPRequestHandler):
             if not self._require_browser_post():
                 return
             self._handle_upload()
+        elif path == "/api/phase2-apply":
+            if not self._require_browser_post():
+                return
+            self._handle_api_phase2_apply()
         elif path.startswith("/api/"):
             if not self._require_browser_post():
                 return
@@ -713,6 +918,71 @@ class DeskHandler(BaseHTTPRequestHandler):
         view = desk_store.get_inbox_view("handoff", config=self.desk.config, state_dir=self.desk.state_dir)
         self._send_json(200, view)
 
+    def _phase2_config(self) -> StemmaConfig:
+        """Resolve the StemmaConfig for the phase-2 endpoints."""
+
+        desk = self.desk
+        if desk.config is not None:
+            return desk.config if isinstance(desk.config, StemmaConfig) else StemmaConfig.load(desk.config)
+        return StemmaConfig.load(desk.state_dir, required=False)
+
+    def _handle_api_phase2_plan(self) -> None:
+        """GET /api/phase2-plan — compact plan + living status, zero host paths."""
+
+        if not self._require_session():
+            return
+        from . import living
+        from .phase2 import compact_phase2_plan, plan_phase2
+
+        cfg = self._phase2_config()
+        payload = compact_phase2_plan(plan_phase2(cfg))
+        payload["living_status"] = living.living_status(cfg)
+        self._send_json(200, payload)
+
+    def _handle_api_phase2_apply(self) -> None:
+        """POST /api/phase2-apply — confirmed phase-2 apply (CSRF-checked).
+
+        The browser must echo the ``plan_sha256`` from a fresh
+        ``GET /api/phase2-plan``; any staging change between plan and apply
+        is refused with ``409``.  Host paths are scrubbed from the response.
+        """
+
+        from .phase2 import Phase2Error, apply_phase2, compact_phase2_plan, plan_phase2, scrub_host_paths
+
+        desk = self.desk
+        cfg = self._phase2_config()
+        body = self._read_json_body()
+        if body is None:
+            self._send_error_json(400, "Invalid JSON body")
+            return
+        plan_sha256 = str(body.get("plan_sha256") or "")
+        plan = plan_phase2(cfg)
+        compact = compact_phase2_plan(plan)
+        if not plan_sha256 or compact["plan_sha256"] != plan_sha256:
+            self._send_json(409, {"error": "Plan changed; refresh and confirm again"})
+            return
+        if compact["blocked_count"] > 0:
+            self._send_json(409, {"error": "Blocked files present in staging"})
+            return
+        try:
+            result = apply_phase2(cfg, manifest=plan, dry_run=False, _authorized_by="human_desk")
+        except Phase2Error as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        desk.notify_mutation()
+        root = str(cfg.root)
+        response: dict[str, Any] = {
+            "applied": [scrub_host_paths(str(path), root + "/", root) for path in result.get("applied", []) or []],
+            "dry_run": False,
+            "files_count": int(result.get("file_count", 0) or 0),
+            "warnings": scrub_host_paths(result.get("warnings", []) or [], root),
+        }
+        if "living_refreshed" in result:
+            response["living_refreshed"] = bool(result["living_refreshed"])
+        if "living_count" in result:
+            response["living_count"] = result["living_count"]
+        self._send_json(200, response)
+
     def _handle_events(self) -> None:
         desk = self.desk
         if not self._require_session():
@@ -757,6 +1027,9 @@ class DeskHandler(BaseHTTPRequestHandler):
             pass
         finally:
             desk.sse_release()
+            # Never keep an SSE socket alive after the stream ends (shutdown
+            # or error): close it so the client observes EOF promptly.
+            self.close_connection = True
 
     def _handle_file(self, attachment_id: str) -> None:
         if not self._require_session():
@@ -1186,19 +1459,45 @@ def _probe_running_server(state_dir: Path) -> dict[str, Any] | None:
     return info
 
 
+def _runtime_url(info: dict[str, Any]) -> str:
+    """Browser URL for a running server described by its runtime-file info.
+
+    ``auth == "none"`` servers get a plain URL (no ``?open=`` ticket);
+    everything else uses the fresh one-time ticket URL from the probe.
+    """
+
+    port = int(info["port"])
+    if str(info.get("auth") or "ticket") == "none":
+        return f"http://{_display_host(str(info.get('host') or '127.0.0.1'))}:{port}/"
+    ticket_url = info.get("ticket_url")
+    return str(ticket_url) if ticket_url else f"http://127.0.0.1:{port}/"
+
+
 def run_server(
     config: Any = None,
     *,
     state_dir: str | Path | None = None,
     port: int | None = None,
+    host: str | None = None,
+    auth: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
     print_url: bool = True,
     open_browser: bool = False,
 ) -> None:
     """Run the desk server in the foreground; Ctrl+C shuts down cleanly."""
 
     sd = _state_dir(config, state_dir)
-    bind_port = _bind_port(config, port)
-    server = DeskServer(("127.0.0.1", bind_port), DeskHandler, config=config, state_dir=sd)
+    bind_host, resolved_auth, extra_hosts = _resolve_desk_access(config, host, auth, allowed_hosts)
+    bind_port = _bind_port(config, port, bind_host)
+    server = DeskServer(
+        (bind_host, bind_port),
+        DeskHandler,
+        config=config,
+        state_dir=sd,
+        host=bind_host,
+        auth=resolved_auth,
+        allowed_hosts=extra_hosts,
+    )
     actual_port = server.server_port
     _write_runtime_file(
         sd,
@@ -1208,21 +1507,59 @@ def run_server(
             "control_token": server.control_token,
             "started_at": server.started_at,
             "code_mark": server.code_mark_value,
+            "host": bind_host,
+            "auth": resolved_auth,
         },
     )
-    ticket = server.issue_ticket()
-    url = f"http://127.0.0.1:{actual_port}/?open={ticket}"
+    if resolved_auth == "none" and bind_host != "127.0.0.1":
+        print(
+            "WARNING: Stemma Desk is open on the LAN without authentication. "
+            "Anyone on your local network can read/modify the desk.",
+            file=sys.stderr,
+            flush=True,
+        )
+    if resolved_auth == "none":
+        url = f"http://{_display_host(bind_host)}:{actual_port}/"
+    else:
+        ticket = server.issue_ticket()
+        url = f"http://127.0.0.1:{actual_port}/?open={ticket}"
     if print_url:
-        print(f"Stemma Desk listening on http://127.0.0.1:{actual_port}")
-        print(f"Open this one-time URL in your browser:\n  {url}")
+        if bind_host in ("127.0.0.1", "0.0.0.0", "localhost", "::1", "::"):
+            print(f"Stemma Desk listening on http://127.0.0.1:{actual_port}")
+        else:
+            print(f"Stemma Desk listening on http://{bind_host}:{actual_port}")
+        if bind_host == "0.0.0.0":
+            lan_ip = _detect_lan_ip()
+            if lan_ip is not None:
+                print(f"Stemma Desk LAN URL: http://{lan_ip}:{actual_port}/")
+        if resolved_auth == "none":
+            print(f"Open this URL in your browser:\n  {url}")
+        else:
+            print(f"Open this one-time URL in your browser:\n  {url}")
         print("Press Ctrl+C to stop.", flush=True)
     if open_browser:
         _open_browser(url)
+    previous_sigterm: Any = None
+    if threading.current_thread() is threading.main_thread():
+        def _request_stop(signum: int, frame: Any) -> None:
+            # Lock-free: the handler ONLY sets a flag.  service_actions()
+            # (running on the serve_forever poll loop) does the real shutdown.
+            server._stop_requested = True
+
+        try:
+            previous_sigterm = signal.signal(signal.SIGTERM, _request_stop)
+        except (OSError, RuntimeError, ValueError):
+            previous_sigterm = None
     try:
-        server.serve_forever(poll_interval=0.2)
+        server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         pass
     finally:
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (OSError, RuntimeError, ValueError):
+                pass
         server.shutdown_event.set()
         with server.sse_condition:
             server.sse_condition.notify_all()
@@ -1258,15 +1595,21 @@ def open_desk(
     *,
     state_dir: str | Path | None = None,
     port: int | None = None,
+    host: str | None = None,
+    auth: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
     background: bool = False,
     open_browser: bool = True,
 ) -> dict[str, Any]:
     """Open the desk: reuse a running server or start a fresh one.
 
     Returns a dict with ``url``, ``port``, ``reused`` and ``pid`` keys.
+    When the running server uses ``auth == "none"``, ``url`` is the plain
+    desk URL — no ``?open=`` ticket is ever forced.
     """
 
     sd = _state_dir(config, state_dir)
+    bind_host, resolved_auth, extra_hosts = _resolve_desk_access(config, host, auth, allowed_hosts)
     existing = _probe_running_server(sd)
     if existing is not None:
         active_port = int(existing["port"])
@@ -1276,7 +1619,7 @@ def open_desk(
                 f"(requested port {port} ignored)",
                 file=sys.stderr,
             )
-        url = str(existing["ticket_url"])
+        url = _runtime_url(existing)
         if open_browser:
             _open_browser(url)
         return {"url": url, "port": active_port, "reused": True, "pid": existing.get("pid")}
@@ -1284,13 +1627,24 @@ def open_desk(
     _remove_runtime_file(sd)
 
     if not background:
-        run_server(config, state_dir=sd, port=port, open_browser=open_browser)
+        run_server(
+            config,
+            state_dir=sd,
+            port=port,
+            host=bind_host,
+            auth=resolved_auth,
+            allowed_hosts=extra_hosts,
+            open_browser=open_browser,
+        )
         return {"url": "", "port": 0, "reused": False, "pid": os.getpid()}
 
     # Background: launch a detached child and poll for the runtime file.
     cmd = [sys.executable, "-m", "stemma.desk_server", "--background-child"]
     if port is not None:
         cmd.extend(["--port", str(int(port))])
+    cmd.extend(["--host", bind_host, "--auth", resolved_auth])
+    for extra in extra_hosts:
+        cmd.extend(["--allow-host", extra])
     if state_dir is not None:
         cmd.extend(["--state-dir", str(sd)])
     elif isinstance(config, StemmaConfig):
@@ -1309,7 +1663,7 @@ def open_desk(
     while time.monotonic() < deadline:
         info = _probe_running_server(sd)
         if info is not None:
-            url = str(info["ticket_url"])
+            url = _runtime_url(info)
             if open_browser:
                 _open_browser(url)
             return {"url": url, "port": int(info["port"]), "reused": False, "pid": info.get("pid")}
@@ -1367,13 +1721,24 @@ def _background_child_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="stemma-desk-child")
     parser.add_argument("--background-child", action="store_true")
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--auth", default=None, choices=("ticket", "none"))
+    parser.add_argument("--allow-host", action="append", default=None)
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("--root", default=None)
     args = parser.parse_args(argv)
     config: Any = None
     if args.root:
         config = args.root
-    run_server(config, state_dir=args.state_dir, port=args.port, print_url=False)
+    run_server(
+        config,
+        state_dir=args.state_dir,
+        port=args.port,
+        host=args.host,
+        auth=args.auth,
+        allowed_hosts=args.allow_host,
+        print_url=False,
+    )
     return 0
 
 

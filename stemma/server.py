@@ -209,12 +209,274 @@ def archive_policy(url_or_host: str) -> dict[str, Any]:
     return classify_host(url_or_host, config=_config())
 
 
-def claims_summary() -> dict[str, Any]:
-    """Return read-only claim status, generation, and proximity statistics."""
+def claims_summary(
+    include_items: bool = False,
+    status: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Return read-only claim status, generation, and proximity statistics.
 
+    With ``include_items=True``, also returns a paginated ``items`` page
+    (``total_count`` / ``has_more`` / ``offset`` / ``limit``), optionally
+    filtered by ``status`` (``open`` / ``proved`` / ``refuted``); every
+    statement is redacted through :func:`stemma.living.redact_living_text`.
+    """
+
+    from .claims import CLAIM_STATUSES, ClaimError, project_claims
     from .claims import claims_summary as summary
+    from .state_io import read_jsonl
 
-    return summary(config=_config())
+    cfg = _config()
+    result = summary(config=cfg)
+    if not include_items:
+        return result
+    status_filter: str | None = None
+    if status is not None:
+        status_filter = str(status).strip()
+        if status_filter not in CLAIM_STATUSES:
+            raise ClaimError(f"unknown status filter: {status!r}", code="invalid_status")
+    try:
+        limit_value = max(1, min(200, int(limit)))
+    except (TypeError, ValueError):
+        limit_value = 50
+    try:
+        offset_value = max(0, int(offset))
+    except (TypeError, ValueError):
+        offset_value = 0
+    from . import living
+
+    projected = project_claims(read_jsonl(cfg.state_path / "claims.jsonl"))
+    selected = [
+        (identifier, claim)
+        for identifier, claim in sorted(projected.items())
+        if status_filter is None or str(claim.get("status", "open")) == status_filter
+    ]
+    total_count = len(selected)
+    items = []
+    for identifier, claim in selected[offset_value : offset_value + limit_value]:
+        items.append(
+            {
+                "id": identifier,
+                "statement": living.redact_living_text(str(claim.get("statement", "") or ""), config=cfg),
+                "kind": claim.get("kind"),
+                "status": claim.get("status"),
+                "generation": claim.get("generation"),
+                "source_ids": [
+                    str(source.get("source_id") or source.get("id") or "") for source in claim.get("sources", [])
+                ],
+            }
+        )
+    result.update(
+        {
+            "total_count": total_count,
+            "has_more": offset_value + len(items) < total_count,
+            "offset": offset_value,
+            "limit": limit_value,
+            "items": items,
+        }
+    )
+    return result
+
+
+# Strict per-action parameter allowlist for claims_record.  Any non-None
+# parameter outside the action's allowed set is rejected, and status changes
+# (set_status) are intentionally NOT exposed over MCP — verdicts stay human.
+_CLAIMS_RECORD_PARAMS: dict[str, dict[str, tuple[str, ...]]] = {
+    "create": {
+        "required": ("statement", "kind", "source_id", "quotes", "text_path", "origin"),
+        "optional": ("generation", "independence_group", "one_origin_because", "max_gap_chars"),
+    },
+    "add_source": {
+        "required": ("claim_id", "source_id", "quotes", "text_path", "origin"),
+        "optional": ("independence_group", "supersedes_source_id", "max_gap_chars"),
+    },
+    "add_review": {
+        "required": ("claim_id", "reviewer", "verdict"),
+        "optional": ("note",),
+    },
+}
+
+
+def claims_record(
+    action: str,
+    statement: str | None = None,
+    kind: str | None = None,
+    generation: int | None = None,
+    claim_id: str | None = None,
+    source_id: str | None = None,
+    quotes: list[str] | None = None,
+    text_path: str | None = None,
+    origin: str | None = None,
+    independence_group: str | None = None,
+    one_origin_because: str | None = None,
+    supersedes_source_id: str | None = None,
+    max_gap_chars: int | None = None,
+    reviewer: str | None = None,
+    verdict: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Append claim evidence: create, add_source or add_review ONLY.
+
+    Status changes are never exposed (human-only).  Every action is validated
+    against a strict per-action parameter allowlist — unknown actions and
+    disallowed non-None parameters raise ``ClaimError(code="unexpected_parameters")``
+    listing the expected fields.  ``text_path`` is confined to ``sources/``
+    and ``staging/`` (never the repo root) with every symlink component
+    refused.  ``add_review`` forces ``kind="ai"`` server-side.
+    """
+
+    from .claims import DEFAULT_MAX_GAP_CHARS, ClaimError, add_review, add_source, create_claim
+
+    action_value = str(action or "").strip()
+    spec = _CLAIMS_RECORD_PARAMS.get(action_value)
+    if spec is None:
+        raise ClaimError(
+            f"unknown action {action_value!r}; expected one of {sorted(_CLAIMS_RECORD_PARAMS)}",
+            code="unexpected_parameters",
+        )
+    provided = {
+        name: value
+        for name, value in (
+            ("statement", statement),
+            ("kind", kind),
+            ("generation", generation),
+            ("claim_id", claim_id),
+            ("source_id", source_id),
+            ("quotes", quotes),
+            ("text_path", text_path),
+            ("origin", origin),
+            ("independence_group", independence_group),
+            ("one_origin_because", one_origin_because),
+            ("supersedes_source_id", supersedes_source_id),
+            ("max_gap_chars", max_gap_chars),
+            ("reviewer", reviewer),
+            ("verdict", verdict),
+            ("note", note),
+        )
+        if value is not None
+    }
+    allowed = set(spec["required"]) | set(spec["optional"])
+    unexpected = sorted(set(provided) - allowed)
+    if unexpected:
+        raise ClaimError(
+            f"unexpected parameters for action {action_value!r}: {unexpected}; "
+            f"expected fields: {sorted(allowed)}",
+            code="unexpected_parameters",
+        )
+    missing = [name for name in spec["required"] if name not in provided]
+    if missing:
+        raise ClaimError(
+            f"missing required parameters for action {action_value!r}: {missing}; "
+            f"expected fields: {sorted(allowed)}",
+            code="unexpected_parameters",
+        )
+    cfg = _config()
+    max_gap = max_gap_chars if max_gap_chars is not None else DEFAULT_MAX_GAP_CHARS
+    if action_value == "add_review":
+        return add_review(
+            str(claim_id),
+            reviewer=str(reviewer),
+            kind="ai",  # forced server-side; passing kind is rejected above
+            verdict=str(verdict),
+            note=str(note or ""),
+            config=cfg,
+        )
+    # create / add_source both take a transcript: confine it strictly to
+    # sources/ and staging/ — NEVER the repository root.
+    safe_text_path = str(_assert_symlink_safe(str(text_path), (cfg.sources_path, cfg.staging_path)))
+    if action_value == "create":
+        return create_claim(
+            str(statement),
+            kind=str(kind),
+            generation=generation,
+            source_id=str(source_id),
+            quotes=quotes or [],
+            text_path=safe_text_path,
+            origin=str(origin),
+            independence_group=independence_group,
+            one_origin_because=str(one_origin_because or ""),
+            max_gap_chars=max_gap,
+            config=cfg,
+        )
+    return add_source(
+        str(claim_id),
+        source_id=str(source_id),
+        quotes=quotes or [],
+        text_path=safe_text_path,
+        origin=str(origin),
+        independence_group=independence_group,
+        supersedes_source_id=supersedes_source_id,
+        max_gap_chars=max_gap,
+        config=cfg,
+    )
+
+
+def phase2_plan() -> dict[str, Any]:
+    """Return a compact, host-path-free summary of the current phase-2 plan."""
+
+    from .phase2 import compact_phase2_plan, plan_phase2
+
+    cfg = _config()
+    return compact_phase2_plan(plan_phase2(cfg))
+
+
+def phase2_apply(plan_sha256: str, dry_run: bool = False) -> dict[str, Any]:
+    """Apply the current phase-2 plan — only when explicitly opted in.
+
+    Requires ``phase2.allow_mcp_apply: true`` in stemma.yaml.  The caller must
+    pass the ``plan_sha256`` from a fresh :func:`phase2_plan` call; any
+    staging change between plan and apply is refused (``plan_mismatch``), as
+    are blocked files (``blocked_files``).  The result never contains host
+    paths.
+    """
+
+    from .phase2 import Phase2Error, apply_phase2, compact_phase2_plan, plan_phase2, scrub_host_paths
+
+    cfg = _config()
+    if not bool(cfg.phase2.get("allow_mcp_apply", False)):
+        return _structured_error(
+            "MCP phase2 apply is disabled for this repository",
+            "mcp_apply_disabled",
+            "Enable phase2.allow_mcp_apply: true in stemma.yaml, or use the Human Desk / CLI stemma phase2 apply",
+        )
+    plan = plan_phase2(cfg)
+    compact = compact_phase2_plan(plan)
+    if compact["plan_sha256"] != str(plan_sha256 or ""):
+        return _structured_error(
+            "Plan changed since it was read; refresh and confirm again",
+            "plan_mismatch",
+            "Call phase2_plan again and retry with the fresh plan_sha256",
+        )
+    if compact["blocked_count"] > 0:
+        return _structured_error(
+            "Blocked files present in staging",
+            "blocked_files",
+            "Remove or resolve the blocked staging files, then call phase2_plan again",
+        )
+    try:
+        result = apply_phase2(cfg, manifest=plan, dry_run=bool(dry_run), _authorized_by="mcp_opt_in")
+    except Phase2Error as exc:
+        return _structured_error(
+            str(exc),
+            "phase2_error",
+            "Inspect the plan locally with: stemma phase2 plan && stemma phase2 apply",
+        )
+    root = str(cfg.root)
+    applied = [
+        scrub_host_paths(str(path), root + "/", root) for path in result.get("applied", []) or []
+    ]
+    response: dict[str, Any] = {
+        "applied": applied,
+        "dry_run": bool(result.get("dry_run")),
+        "files_count": int(result.get("file_count", 0) or 0),
+        "warnings": scrub_host_paths(result.get("warnings", []) or [], root),
+    }
+    if "living_refreshed" in result:
+        response["living_refreshed"] = bool(result["living_refreshed"])
+    if "living_count" in result:
+        response["living_count"] = result["living_count"]
+    return response
 
 
 def search_links(
@@ -466,6 +728,7 @@ def _wrap_tool(function: Any) -> Any:
 
     @functools.wraps(function)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        from .claims import ClaimError
         from .config import ConfigError, RepoGuardError
         from .connectors.matchid import MatchidError
         from .hitl import HitlPauseError
@@ -475,6 +738,13 @@ def _wrap_tool(function: Any) -> Any:
             return function(*args, **kwargs)
         except HitlPauseError:
             raise
+        except ClaimError as exc:
+            return _structured_error(
+                str(exc),
+                exc.code or "claim_error",
+                "Use action create|add_source|add_review with only its allowed parameters; "
+                "text_path must be a file inside sources/ or staging/",
+            )
         except RepoGuardError as exc:
             return _structured_error(
                 str(exc),
@@ -516,9 +786,11 @@ _READ_ONLY_LOCAL_TOOLS = {
     "claims_summary",
     "search_links",
     "desk_inbox",
+    "phase2_plan",
 }
 _READ_ONLY_NETWORK_TOOLS = {"matchid_search"}
-_LOCAL_WRITE_TOOLS = {"enhance_crop", "registry_log", "desk_enqueue", "desk_update"}
+_LOCAL_WRITE_TOOLS = {"enhance_crop", "registry_log", "desk_enqueue", "desk_update", "claims_record"}
+_DESTRUCTIVE_LOCAL_TOOLS = {"phase2_apply"}
 _EXTERNAL_VISION_TOOLS = {"vision_screen", "vision_transcribe"}
 
 
@@ -533,6 +805,8 @@ def _tool_annotations(name: str, annotations_cls: Any) -> Any:
         return annotations_cls(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
     if name in _LOCAL_WRITE_TOOLS:
         return annotations_cls(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+    if name in _DESTRUCTIVE_LOCAL_TOOLS:
+        return annotations_cls(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
     if name in _EXTERNAL_VISION_TOOLS:
         return annotations_cls(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
     return None
@@ -553,10 +827,13 @@ TOOL_FUNCTIONS = (
     matchid_search,
     archive_policy,
     claims_summary,
+    claims_record,
     search_links,
     desk_enqueue,
     desk_inbox,
     desk_update,
+    phase2_plan,
+    phase2_apply,
 )
 
 
@@ -615,6 +892,7 @@ __all__ = [
     "archive_policy",
     "budget_status",
     "build_server",
+    "claims_record",
     "claims_summary",
     "convert_republican_date",
     "desk_enqueue",
@@ -628,6 +906,8 @@ __all__ = [
     "index_check",
     "main",
     "matchid_search",
+    "phase2_apply",
+    "phase2_plan",
     "registry_log",
     "search_links",
     "vision_screen",

@@ -105,3 +105,35 @@ export function button(label, onClick, { kind = "", small = false, disabled = fa
     label,
   );
 }
+
+// Copy text to the clipboard, with a plain-HTTP fallback.
+//
+// navigator.clipboard requires a secure context (https or loopback); on a
+// plain http://192.168.x.x:8865/ LAN origin it is missing or rejects, so we
+// fall back to a temporary off-screen <textarea> + document.execCommand.
+// Zero unsafe HTML sinks, zero inline styles: the textarea is positioned by
+// the .sr-copy stylesheet class only.
+export async function copyText(text) {
+  const value = String(text ?? "");
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Denied or insecure context: fall through to the legacy path.
+    }
+  }
+  const area = document.createElement("textarea");
+  area.className = "sr-copy";
+  area.value = value;
+  area.setAttribute("readonly", "");
+  area.setAttribute("aria-hidden", "true");
+  document.body.append(area);
+  try {
+    area.select();
+    area.setSelectionRange(0, value.length);
+    return document.execCommand("copy");
+  } finally {
+    area.remove();
+  }
+}

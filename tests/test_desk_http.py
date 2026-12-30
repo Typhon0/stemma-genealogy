@@ -5,14 +5,16 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import threading
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import pytest
 
-from stemma import desk_store
+from stemma import desk_store, living
 from stemma.desk_server import (
     MAX_STREAMS,
     DeskHandler,
@@ -20,6 +22,7 @@ from stemma.desk_server import (
     _read_runtime_file,
     _write_runtime_file,
     open_desk,
+    run_server,
     stop_desk,
 )
 
@@ -379,7 +382,7 @@ def test_security_headers_on_app_responses(auth) -> None:
 
 def test_assets_served_with_allowlist(auth) -> None:
     _, port, _, cookie = auth
-    for name in ("app.js", "api.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"):
+    for name in ("app.js", "api.js", "canvas.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"):
         status, headers, body = _request(port, "GET", f"/assets/{name}", headers={"Cookie": cookie})
         assert status == 200, name
         assert len(body) > 0, name
@@ -1249,7 +1252,7 @@ def test_desk_ui_files_exist_in_package() -> None:
     import importlib.resources
 
     ui_dir = importlib.resources.files("stemma").joinpath("desk_ui")
-    expected = {"app.js", "api.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"}
+    expected = {"app.js", "api.js", "canvas.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"}
     for name in expected:
         resource = ui_dir.joinpath(name)
         assert resource.is_file(), f"Missing desk_ui/{name}"
@@ -1269,10 +1272,34 @@ def test_desk_ui_no_forbidden_patterns() -> None:
         "eval(",
         "new Function",
     ]
-    for name in ("app.js", "api.js", "dom.js", "i18n.js", "views.js"):
+    for name in ("app.js", "api.js", "canvas.js", "dom.js", "i18n.js", "views.js"):
         text = ui_dir.joinpath(name).read_text(encoding="utf-8")
         for pattern in forbidden:
             assert pattern not in text, f"{pattern} found in desk_ui/{name}"
+
+
+def test_desk_ui_no_inline_styles_or_handlers() -> None:
+    """Zero inline style= attributes, .style property writes, or on*= HTML attributes.
+
+    Event wiring must go through dom.js el() (addEventListener) and all
+    styling through stylesheet classes — never element.style / setAttribute.
+    """
+
+    import importlib.resources
+    import re
+
+    ui_dir = importlib.resources.files("stemma").joinpath("desk_ui")
+    forbidden = [
+        re.compile(r"\.style\."),  # element.style.property writes
+        re.compile(r"setAttribute\(\s*[\"']style[\"']"),  # setAttribute("style", ...)
+        re.compile(r"cssText"),
+        re.compile(r"\.setAttribute\(\s*[\"']on\w+[\"']"),  # setAttribute("onclick", ...)
+    ]
+    for name in ("app.js", "api.js", "canvas.js", "dom.js", "i18n.js", "views.js"):
+        text = ui_dir.joinpath(name).read_text(encoding="utf-8")
+        for pattern in forbidden:
+            match = pattern.search(text)
+            assert match is None, f"{pattern.pattern!r} found in desk_ui/{name}: {match.group(0)!r}"
 
 
 def test_desk_ui_index_no_inline_handlers() -> None:
@@ -1287,3 +1314,729 @@ def test_desk_ui_index_no_inline_handlers() -> None:
     assert "onerror=" not in text
     assert "onload=" not in text
     assert "javascript:" not in text
+
+
+# ---------------------------------------------------------------------------
+# Lot 3: opt-in LAN & no-ticket mode (--lan, --host, --no-ticket, --allow-host)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def server_factory(tmp_path: Path):
+    """Start DeskServer instances with custom bind/auth options; clean up all."""
+
+    started: list[tuple[DeskServer, threading.Thread]] = []
+
+    def factory(**kwargs: Any) -> tuple[DeskServer, int, Path]:
+        bind = kwargs.pop("bind", "127.0.0.1")
+        handler_class = kwargs.pop("handler_class", DeskHandler)
+        state_dir = tmp_path / f"state-{len(started)}"
+        state_dir.mkdir()
+        server = DeskServer((bind, 0), handler_class, state_dir=state_dir, **kwargs)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        started.append((server, thread))
+        return server, server.server_port, state_dir
+
+    yield factory
+    for server, thread in started:
+        server.shutdown_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+class _LanClientHandler(DeskHandler):
+    """DeskHandler simulating a request that arrives from a LAN address."""
+
+    def setup(self) -> None:
+        super().setup()
+        self.client_address = ("192.168.1.50", 52314)
+
+
+def _wait_runtime_file(state_dir: Path, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        info = _read_runtime_file(state_dir)
+        if info is not None:
+            return info
+        time.sleep(0.05)
+    raise AssertionError(f"runtime file never appeared in {state_dir}")
+
+
+# -- 1. Default strict mode is unchanged ------------------------------------
+
+
+def test_default_strict_mode_rejects_localhost_and_requires_ticket(desk_server) -> None:
+    _, port, _ = desk_server
+    status, _, _ = _request(port, "GET", "/", host=f"localhost:{port}")
+    assert status == 403
+    status, _, _ = _request(port, "GET", "/api/board")
+    assert status == 401
+
+
+def test_is_allowed_host_strict_default() -> None:
+    from stemma.desk_server import _is_allowed_host
+
+    empty = frozenset()
+    assert _is_allowed_host("127.0.0.1:8865", port=8865, bind_host="127.0.0.1", allowed_hosts=empty)
+    assert not _is_allowed_host("localhost:8865", port=8865, bind_host="127.0.0.1", allowed_hosts=empty)
+    assert not _is_allowed_host("127.0.0.1", port=8865, bind_host="127.0.0.1", allowed_hosts=empty)
+    assert not _is_allowed_host("127.0.0.1:9999", port=8865, bind_host="127.0.0.1", allowed_hosts=empty)
+    assert not _is_allowed_host(":8865", port=8865, bind_host="127.0.0.1", allowed_hosts=empty)
+    assert not _is_allowed_host("", port=8865, bind_host="127.0.0.1", allowed_hosts=empty)
+
+
+# -- 2. LAN bind (0.0.0.0) with ticket auth -----------------------------------
+
+
+def test_is_allowed_host_lan_bind() -> None:
+    from stemma.desk_server import _is_allowed_host
+
+    empty = frozenset()
+    for header in (
+        "127.0.0.1:8865",
+        "localhost:8865",
+        "192.168.1.42:8865",
+        "10.0.0.5:8865",
+        "172.16.0.9:8865",
+        "100.64.0.10:8865",
+        "[::1]:8865",
+        "[fd00::1]:8865",
+    ):
+        assert _is_allowed_host(header, port=8865, bind_host="0.0.0.0", allowed_hosts=empty), header
+    for header in (
+        "evil.example:8865",
+        "8.8.8.8:8865",
+        "172.32.0.1:8865",
+        "100.128.0.1:8865",
+        "192.168.1.42:9999",
+        "192.168.1.42",
+    ):
+        assert not _is_allowed_host(header, port=8865, bind_host="0.0.0.0", allowed_hosts=empty), header
+
+
+def test_lan_mode_accepts_private_hosts_rejects_external(server_factory) -> None:
+    _, port, _ = server_factory(bind="0.0.0.0", host="0.0.0.0")
+    for host in (
+        f"127.0.0.1:{port}",
+        f"localhost:{port}",
+        f"192.168.1.42:{port}",
+        f"10.0.0.5:{port}",
+        f"100.64.0.10:{port}",
+    ):
+        status, _, _ = _request(port, "GET", "/", host=host)
+        assert status == 401, host  # Host accepted; ticket still required.
+    status, _, _ = _request(port, "GET", "/", host=f"evil.example:{port}")
+    assert status == 403
+
+
+def test_lan_mode_ticket_auth_still_works(server_factory) -> None:
+    """Ticket exchange + cookie work identically when bound to 0.0.0.0."""
+
+    server, port, _ = server_factory(bind="0.0.0.0", host="0.0.0.0")
+    ticket = _get_ticket(server, port)
+    cookie = _exchange_ticket(port, ticket)
+    status, _, body = _request(
+        port, "GET", "/api/board", host=f"192.168.1.42:{port}", headers={"Cookie": cookie}
+    )
+    assert status == 200
+    assert "items" in json.loads(body)
+
+
+# -- 3. Explicit allowed_hosts -------------------------------------------------
+
+
+def test_is_allowed_host_explicit_allowlist() -> None:
+    from stemma.desk_server import _is_allowed_host
+
+    allowed = frozenset({"devbox.local"})
+    assert _is_allowed_host("devbox.local:8865", port=8865, bind_host="127.0.0.1", allowed_hosts=allowed)
+    assert _is_allowed_host("DevBox.LOCAL:8865", port=8865, bind_host="127.0.0.1", allowed_hosts=allowed)
+    assert _is_allowed_host("127.0.0.1:8865", port=8865, bind_host="127.0.0.1", allowed_hosts=allowed)
+    assert not _is_allowed_host("localhost:8865", port=8865, bind_host="127.0.0.1", allowed_hosts=allowed)
+    assert not _is_allowed_host("evil.example:8865", port=8865, bind_host="127.0.0.1", allowed_hosts=allowed)
+
+
+def test_allowed_hosts_extra_hostname(server_factory) -> None:
+    _, port, _ = server_factory(allowed_hosts=["devbox.local"])
+    status, _, _ = _request(port, "GET", "/", host=f"devbox.local:{port}")
+    assert status == 401  # Host accepted; ticket still required.
+    status, _, _ = _request(port, "GET", "/", host=f"127.0.0.1:{port}")
+    assert status == 401  # loopback literal keeps working
+    status, _, _ = _request(port, "GET", "/", host=f"evil.example:{port}")
+    assert status == 403
+    status, _, _ = _request(port, "GET", "/", host=f"localhost:{port}")
+    assert status == 403  # bind is still 127.0.0.1: localhost stays rejected
+
+
+# -- 4. auth="none" (--no-ticket) ------------------------------------------------
+
+
+def test_no_ticket_mode_serves_gets_without_cookie(server_factory) -> None:
+    _, port, _ = server_factory(bind="0.0.0.0", host="0.0.0.0", auth="none")
+    for path in ("/", "/api/board", "/assets/app.js"):
+        status, _, _ = _request(port, "GET", path, host=f"192.168.1.42:{port}")
+        assert status == 200, path
+
+
+def test_no_ticket_mode_still_enforces_csrf_on_posts(server_factory) -> None:
+    _, port, _ = server_factory(bind="0.0.0.0", host="0.0.0.0", auth="none")
+    lan_host = f"192.168.1.42:{port}"
+    payload = json.dumps({"text": "bonjour"}).encode()
+    # No X-Desk header -> 403.
+    status, _, _ = _request(
+        port,
+        "POST",
+        "/api/lead",
+        host=lan_host,
+        headers={"Origin": f"http://{lan_host}", "Content-Type": "application/json"},
+        body=payload,
+    )
+    assert status == 403
+    # Foreign Origin -> 403.
+    status, _, _ = _request(
+        port,
+        "POST",
+        "/api/lead",
+        host=lan_host,
+        headers={"Origin": "https://evil.example.com", "X-Desk": "1", "Content-Type": "application/json"},
+        body=payload,
+    )
+    assert status == 403
+    # No Origin at all -> 403.
+    status, _, _ = _request(
+        port,
+        "POST",
+        "/api/lead",
+        host=lan_host,
+        headers={"X-Desk": "1", "Content-Type": "application/json"},
+        body=payload,
+    )
+    assert status == 403
+    # Matching Origin + X-Desk: 1 -> succeeds.
+    status, _, body = _request(
+        port,
+        "POST",
+        "/api/lead",
+        host=lan_host,
+        headers={"Origin": f"http://{lan_host}", "X-Desk": "1", "Content-Type": "application/json"},
+        body=payload,
+    )
+    assert status == 200
+    assert json.loads(body)["id"]
+
+
+# -- 5. /internal/* stays strictly loopback-only --------------------------------
+
+
+def test_internal_endpoints_reject_lan_client_address(server_factory) -> None:
+    server, port, _ = server_factory(
+        bind="0.0.0.0", host="0.0.0.0", auth="none", handler_class=_LanClientHandler
+    )
+    for path in ("/internal/ticket", "/internal/shutdown"):
+        status, _, _ = _request(port, "POST", path, headers={"X-Desk-Control": server.control_token})
+        assert status == 403, path
+
+
+def test_internal_endpoints_reject_lan_host_header(server_factory) -> None:
+    server, port, _ = server_factory(bind="0.0.0.0", host="0.0.0.0", auth="none")
+    for path in ("/internal/ticket", "/internal/shutdown"):
+        status, _, _ = _request(
+            port,
+            "POST",
+            path,
+            headers={"X-Desk-Control": server.control_token},
+            host=f"192.168.1.42:{port}",
+        )
+        assert status == 403, path
+
+
+def test_internal_ticket_still_works_from_loopback_in_lan_mode(server_factory) -> None:
+    server, port, _ = server_factory(bind="0.0.0.0", host="0.0.0.0", auth="none")
+    status, _, body = _request(port, "POST", "/internal/ticket", headers={"X-Desk-Control": server.control_token})
+    assert status == 200
+    assert json.loads(body)["ticket"]
+
+
+def test_stop_desk_works_when_bound_to_all_interfaces(server_factory) -> None:
+    server, port, state_dir = server_factory(bind="0.0.0.0", host="0.0.0.0", auth="none")
+    _write_runtime_file(
+        state_dir,
+        {
+            "pid": os.getpid(),
+            "port": port,
+            "control_token": server.control_token,
+            "started_at": server.started_at,
+            "code_mark": server.code_mark_value,
+            "host": "0.0.0.0",
+            "auth": "none",
+        },
+    )
+    assert stop_desk(state_dir=state_dir) is True
+
+
+# -- 6. CLI flags -----------------------------------------------------------------
+
+
+def test_cli_desk_open_lan_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stemma import cli
+
+    captured: dict[str, Any] = {}
+
+    def fake_open_desk(config: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"url": "http://192.168.1.42:8865/", "port": 8865, "reused": False, "pid": 1}
+
+    monkeypatch.setattr("stemma.desk_server.open_desk", fake_open_desk)
+    rc = cli.main(["--root", str(tmp_path), "desk", "open", "--lan", "--no-browser"])
+    assert rc == 0
+    assert captured["host"] == "0.0.0.0"
+    assert captured["auth"] == "none"
+
+
+def test_cli_desk_open_access_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stemma import cli
+
+    captured: dict[str, Any] = {}
+
+    def fake_open_desk(config: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"url": "http://127.0.0.1:8865/", "port": 8865, "reused": False, "pid": 1}
+
+    monkeypatch.setattr("stemma.desk_server.open_desk", fake_open_desk)
+    rc = cli.main(
+        [
+            "--root",
+            str(tmp_path),
+            "desk",
+            "open",
+            "--host",
+            "0.0.0.0",
+            "--no-ticket",
+            "--allow-host",
+            "devbox.local",
+            "--allow-host",
+            "nas.local",
+            "--no-browser",
+        ]
+    )
+    assert rc == 0
+    assert captured["host"] == "0.0.0.0"
+    assert captured["auth"] == "none"
+    assert captured["allowed_hosts"] == ["devbox.local", "nas.local"]
+    # No flags -> None everywhere (cfg.desk defaults apply downstream).
+    captured.clear()
+    rc = cli.main(["--root", str(tmp_path), "desk", "open", "--no-browser"])
+    assert rc == 0
+    assert captured["host"] is None
+    assert captured["auth"] is None
+    assert captured["allowed_hosts"] is None
+
+
+def test_cli_desk_demo_lan_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from stemma import cli
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_demo(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"items": [], "pauses": [], "arbitrations": []}
+
+    monkeypatch.setattr("stemma.desk_demo.run_demo", fake_run_demo)
+    rc = cli.main(["--root", str(tmp_path), "desk", "demo", "--lan", "--no-browser"])
+    assert rc == 0
+    assert captured["host"] == "0.0.0.0"
+    assert captured["auth"] == "none"
+
+
+# -- 7. Lifecycle: run_server / open_desk with LAN & no-ticket -------------------
+
+
+def test_run_server_lan_no_ticket_warns_and_prints_lan_url(tmp_path: Path, capsys) -> None:
+    from stemma.desk_server import _detect_lan_ip, run_server
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    thread = threading.Thread(
+        target=run_server,
+        kwargs={"state_dir": state_dir, "port": 0, "host": "0.0.0.0", "auth": "none"},
+        daemon=True,
+    )
+    thread.start()
+    info = _wait_runtime_file(state_dir)
+    assert info["host"] == "0.0.0.0"
+    assert info["auth"] == "none"
+    assert stop_desk(state_dir=state_dir) is True
+    thread.join(timeout=5)
+    captured = capsys.readouterr()
+    assert (
+        "WARNING: Stemma Desk is open on the LAN without authentication. "
+        "Anyone on your local network can read/modify the desk." in captured.err
+    )
+    assert "Stemma Desk listening on http://127.0.0.1:" in captured.out
+    assert "?open=" not in captured.out  # no ticket URL in no-ticket mode
+    lan_ip = _detect_lan_ip()
+    if lan_ip is not None:
+        assert f"http://{lan_ip}:" in captured.out
+
+
+def test_run_server_default_mode_unchanged(tmp_path: Path, capsys) -> None:
+    from stemma.desk_server import run_server
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    thread = threading.Thread(target=run_server, kwargs={"state_dir": state_dir, "port": 0}, daemon=True)
+    thread.start()
+    info = _wait_runtime_file(state_dir)
+    assert info["host"] == "127.0.0.1"
+    assert info["auth"] == "ticket"
+    assert stop_desk(state_dir=state_dir) is True
+    thread.join(timeout=5)
+    captured = capsys.readouterr()
+    assert "WARNING" not in captured.err
+    assert "?open=" in captured.out  # one-time ticket URL printed, as before
+    assert "LAN URL" not in captured.out
+
+
+def test_open_desk_reuse_no_ticket_returns_plain_url(server_factory) -> None:
+    server, port, state_dir = server_factory(bind="0.0.0.0", host="0.0.0.0", auth="none")
+    _write_runtime_file(
+        state_dir,
+        {
+            "pid": os.getpid(),
+            "port": port,
+            "control_token": server.control_token,
+            "started_at": server.started_at,
+            "code_mark": server.code_mark_value,
+            "host": "0.0.0.0",
+            "auth": "none",
+        },
+    )
+    result = open_desk(state_dir=state_dir, open_browser=False)
+    assert result["reused"] is True
+    assert result["port"] == port
+    assert result["url"].startswith("http://")
+    assert result["url"].endswith(f":{port}/")
+    assert "?open=" not in result["url"]
+
+
+def test_detect_lan_ip_returns_valid_literal_or_none() -> None:
+    import ipaddress
+
+    from stemma.desk_server import _detect_lan_ip
+
+    ip = _detect_lan_ip()
+    if ip is not None:
+        ipaddress.ip_address(ip)
+
+
+def test_config_desk_defaults_include_lan_keys(tmp_path: Path) -> None:
+    from stemma.config import StemmaConfig
+
+    cfg = StemmaConfig(root=tmp_path)
+    assert cfg.desk["port"] == 8865
+    assert cfg.desk["lang"] == "fr"
+    assert cfg.desk["host"] == "127.0.0.1"
+    assert cfg.desk["auth"] == "ticket"
+    assert cfg.desk["allowed_hosts"] == []
+
+
+# -- 8. Static UI checks: clipboard fallback introduces no new sinks ------------
+
+
+def test_desk_ui_no_inline_style_attribute_or_unsafe_sinks() -> None:
+    """dom.js/views.js: zero literal style= attributes and zero unsafe DOM sinks."""
+
+    import importlib.resources
+
+    ui_dir = importlib.resources.files("stemma").joinpath("desk_ui")
+    forbidden = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function")
+    for name in ("dom.js", "views.js"):
+        text = ui_dir.joinpath(name).read_text(encoding="utf-8")
+        assert "style=" not in text, f"inline style attribute found in desk_ui/{name}"
+        for pattern in forbidden:
+            assert pattern not in text, f"{pattern} found in desk_ui/{name}"
+
+
+def test_desk_ui_copy_text_fallback_present() -> None:
+    """dom.js exports copyText with an execCommand fallback; views.js uses it."""
+
+    import importlib.resources
+
+    ui_dir = importlib.resources.files("stemma").joinpath("desk_ui")
+    dom = ui_dir.joinpath("dom.js").read_text(encoding="utf-8")
+    views = ui_dir.joinpath("views.js").read_text(encoding="utf-8")
+    css = ui_dir.joinpath("style.css").read_text(encoding="utf-8")
+    assert "export async function copyText" in dom
+    assert 'document.execCommand("copy")' in dom
+    assert '"sr-copy"' in dom
+    assert ".sr-copy" in css
+    assert "navigator.clipboard.writeText" not in views  # replaced by copyText
+    assert "copyText(" in views
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 HTTP endpoints + lock-free SIGTERM (Lot 3)
+# ---------------------------------------------------------------------------
+
+PHASE2_GEDCOM_V1 = """0 HEAD
+1 SOUR stemma
+1 GEDC
+2 VERS 5.5.1
+1 CHAR UTF-8
+0 @I1@ INDI
+1 NAME Jean /Dupont/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1990
+0 TRLR
+"""
+
+PHASE2_GEDCOM_V2 = """0 HEAD
+1 SOUR stemma
+1 GEDC
+2 VERS 5.5.1
+1 CHAR UTF-8
+0 @I1@ INDI
+1 NAME Jean /Dupont/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1990
+0 @I2@ INDI
+1 NAME Marie /Martin/
+1 SEX F
+1 BIRT
+2 DATE 1 JAN 1995
+0 TRLR
+"""
+
+
+@pytest.fixture()
+def desk_server_cfg(config):
+    """Real DeskServer bound to the conftest repo config (ticket auth)."""
+
+    server = DeskServer(("127.0.0.1", 0), DeskHandler, config=config, state_dir=config.state_path)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    yield server, port, config
+    server.shutdown_event.set()
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+@pytest.fixture()
+def auth_cfg(desk_server_cfg):
+    server, port, config = desk_server_cfg
+    ticket = _get_ticket(server, port)
+    cookie = _exchange_ticket(port, ticket)
+    return server, port, config, cookie
+
+
+def _stage(config, relative: str, text: str) -> Path:
+    path = config.staging_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return path
+
+
+def test_phase2_plan_requires_session(desk_server_cfg) -> None:
+    _, port, _ = desk_server_cfg
+    status, _, _ = _request(port, "GET", "/api/phase2-plan")
+    assert status == 401
+
+
+def test_phase2_plan_zero_host_paths(auth_cfg) -> None:
+    _, port, config, cookie = auth_cfg
+    _stage(config, "data/tree.ged", PHASE2_GEDCOM_V2)
+    _stage(config, "state/evil.json", "{}\n")
+    status, _, body = _request(port, "GET", "/api/phase2-plan", headers={"Cookie": cookie})
+    assert status == 200
+    text = body.decode("utf-8")
+    assert str(config.root) not in text
+    payload = json.loads(text)
+    assert payload["ready_count"] == 1
+    assert payload["blocked_count"] == 1
+    assert payload["plan_sha256"]
+    assert "living_status" in payload
+    assert set(payload["living_status"]) >= {"exists", "stale", "count", "reason"}
+    assert all("source" not in file for file in payload["files"])
+
+
+def test_phase2_apply_csrf_enforced(auth_cfg) -> None:
+    _, port, config, cookie = auth_cfg
+    body = json.dumps({"plan_sha256": "x"}).encode()
+    # No session at all -> 401.
+    status, _, _ = _request(port, "POST", "/api/phase2-apply", body=body)
+    assert status == 401
+    # Session but no Origin / X-Desk -> 403 (CSRF).
+    status, _, _ = _request(port, "POST", "/api/phase2-apply", headers={"Cookie": cookie}, body=body)
+    assert status == 403
+    status, _, _ = _request(
+        port,
+        "POST",
+        "/api/phase2-apply",
+        headers={"Cookie": cookie, "Origin": f"http://127.0.0.1:{port}"},
+        body=body,
+    )
+    assert status == 403
+
+
+def test_phase2_apply_plan_mismatch_conflict(auth_cfg) -> None:
+    _, port, config, cookie = auth_cfg
+    _stage(config, "notes.txt", "hello\n")
+    headers = {**_auth_headers(port, cookie), "Content-Type": "application/json"}
+    for bad in ("", "0" * 64, "stale-sha"):
+        status, _, body = _request(
+            port, "POST", "/api/phase2-apply", headers=headers, body=json.dumps({"plan_sha256": bad}).encode()
+        )
+        assert status == 409
+        assert json.loads(body)["error"] == "Plan changed; refresh and confirm again"
+    assert not (config.root / "notes.txt").exists()
+
+
+def test_phase2_apply_blocked_files_conflict(auth_cfg) -> None:
+    _, port, config, cookie = auth_cfg
+    _stage(config, "state/evil.json", "{}\n")
+    status, _, body = _request(port, "GET", "/api/phase2-plan", headers={"Cookie": cookie})
+    plan = json.loads(body)
+    assert plan["blocked_count"] == 1
+    headers = {**_auth_headers(port, cookie), "Content-Type": "application/json"}
+    status, _, body = _request(
+        port,
+        "POST",
+        "/api/phase2-apply",
+        headers=headers,
+        body=json.dumps({"plan_sha256": plan["plan_sha256"]}).encode(),
+    )
+    assert status == 409
+    assert json.loads(body)["error"] == "Blocked files present in staging"
+
+
+def test_phase2_apply_success_updates_tree_and_refreshes_living(auth_cfg, monkeypatch) -> None:
+    monkeypatch.delenv("STEMMA_PHASE", raising=False)
+    _, port, config, cookie = auth_cfg
+    config.gedcom_path.write_text(PHASE2_GEDCOM_V1, encoding="utf-8", newline="\n")
+    living.from_tree(config.gedcom_path, write=True, config=config)
+    assert len(living.load_living_list(config=config)) == 1
+    _stage(config, "data/tree.ged", PHASE2_GEDCOM_V2)
+    status, _, body = _request(port, "GET", "/api/phase2-plan", headers={"Cookie": cookie})
+    plan = json.loads(body)
+    assert plan["ready_count"] == 1 and plan["blocked_count"] == 0
+    headers = {**_auth_headers(port, cookie), "Content-Type": "application/json"}
+    status, _, body = _request(
+        port,
+        "POST",
+        "/api/phase2-apply",
+        headers=headers,
+        body=json.dumps({"plan_sha256": plan["plan_sha256"]}).encode(),
+    )
+    assert status == 200
+    text = body.decode("utf-8")
+    assert str(config.root) not in text
+    result = json.loads(text)
+    assert result["applied"] == ["data/tree.ged"]
+    assert result["files_count"] == 1
+    assert result["dry_run"] is False
+    assert result["living_refreshed"] is True
+    assert result["living_count"] == 2
+    # The tree was updated and the living registry refreshed from it.
+    assert config.gedcom_path.read_text(encoding="utf-8") == PHASE2_GEDCOM_V2
+    assert {entry["full_name"] for entry in living.load_living_list(config=config)} == {
+        "Jean Dupont",
+        "Marie Martin",
+    }
+
+
+def test_lockfree_sigterm_handler_only_sets_flag(config, monkeypatch, tmp_path) -> None:
+    """run_server installs a SIGTERM handler that ONLY sets _stop_requested."""
+
+    import signal as signal_module
+
+    from stemma import desk_server as desk_server_module
+
+    captured: dict[str, Any] = {"calls": []}
+    created: dict[str, Any] = {}
+    real_init = desk_server_module.DeskServer.__init__
+
+    def spy_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        created["server"] = self
+
+    def fake_signal(signum, handler):
+        captured["calls"].append((signum, handler))
+        return "previous-handler"
+
+    monkeypatch.setattr(desk_server_module.DeskServer, "__init__", spy_init)
+    monkeypatch.setattr(desk_server_module.DeskServer, "serve_forever", lambda self, poll_interval=0.5: None)
+    monkeypatch.setattr(signal_module, "signal", fake_signal)
+    run_server(config, state_dir=config.state_path, port=0, print_url=False)
+    server = created["server"]
+    sigterm = [handler for signum, handler in captured["calls"] if signum == signal_module.SIGTERM]
+    assert len(sigterm) == 2  # installed, then restored in finally
+    assert sigterm[1] == "previous-handler"
+    handler = sigterm[0]
+    # Undo run_server's finally cleanup so we observe the handler's own effect.
+    server.shutdown_event.clear()
+    server._stop_requested = False
+    threads_before = len(threading.enumerate())
+    handler(signal_module.SIGTERM, None)
+    # Lock-free: the handler ONLY sets the flag — no Event, no notify, no thread.
+    assert server._stop_requested is True
+    assert server.shutdown_event.is_set() is False
+    assert server._stop_dispatched is False
+    assert len(threading.enumerate()) == threads_before
+
+
+def test_lockfree_stop_request_stops_server_with_open_sse_stream(config) -> None:
+    """_stop_requested + service_actions() stops cleanly with an open SSE stream."""
+
+    server = DeskServer(("127.0.0.1", 0), DeskHandler, config=config, state_dir=config.state_path)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    sock: socket.socket | None = None
+    try:
+        ticket = _get_ticket(server, port)
+        cookie = _exchange_ticket(port, ticket)
+        # Open an SSE stream and keep it open.
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(
+            (
+                "GET /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Cookie: {cookie}\r\n"
+                "Accept: text/event-stream\r\n\r\n"
+            ).encode()
+        )
+        buffer = b""
+        while b"\r\n\r\n" not in buffer:
+            chunk = sock.recv(4096)
+            assert chunk, "SSE handshake failed"
+            buffer += chunk
+        assert b" 200 " in buffer.split(b"\r\n", 1)[0]
+        assert b"text/event-stream" in buffer
+        # Simulate the lock-free SIGTERM handler: ONLY set the flag.
+        server._stop_requested = True
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "serve_forever did not stop after the stop request"
+        assert server.shutdown_event.is_set()
+        assert server._stop_dispatched is True
+        # The open SSE stream is released (EOF or reset — never a timeout).
+        sock.settimeout(5)
+        try:
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+        except ConnectionResetError:
+            pass
+    finally:
+        if sock is not None:
+            sock.close()
+        server.shutdown_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

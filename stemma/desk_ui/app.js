@@ -2,8 +2,8 @@
 
 import { el, clear } from "./dom.js";
 import { t, initI18n, getLang, toggleLang } from "./i18n.js";
-import { getBoard, getSites, postJson, connectEvents } from "./api.js";
-import { queueCard, renderWorkbench, openLeadModal, copyHandoff } from "./views.js";
+import { getBoard, getSites, getPhase2Plan, postJson, connectEvents } from "./api.js";
+import { queueCard, renderWorkbench, openLeadModal, copyHandoff, phase2Card } from "./views.js";
 
 const state = {
   board: null,
@@ -12,6 +12,7 @@ const state = {
   filter: "open",
   selected: null,
   theme: "auto",
+  phase2Plan: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -103,6 +104,16 @@ function renderQueue() {
   clear(list);
   if (state.tab === "activity") {
     list.append(
+      phase2Card(state.phase2Plan, {
+        onRefresh: refreshPhase2Plan,
+        onApplied: async () => {
+          await refreshPhase2Plan();
+          await refresh();
+        },
+        showToast,
+      }),
+    );
+    list.append(
       el(
         "div",
         { class: "btn-row queue-actions" },
@@ -139,10 +150,30 @@ function renderQueue() {
       queueCard(entry, id === selectedId, (selected) => {
         state.selected = selected;
         renderQueue();
-        renderWorkbench(selected, refresh, showToast);
+        renderSelected();
       }),
     );
   }
+}
+
+// Workbench render with the arbitration context (sibling jumps + lazy studio).
+function renderSelected() {
+  renderWorkbench(state.selected, refresh, showToast, {
+    allArbs: (state.board && state.board.arbitrations) || [],
+    onSelectArb: selectArbEntry,
+  });
+}
+
+// Jump directly to a sibling arbitration entry sharing the same scan image.
+function selectArbEntry(arbItem) {
+  const targetId = arbItem.id || arbItem.entry_id;
+  const entry = boardEntries().find(
+    (candidate) => candidate.kind === "arb" && (candidate.item.id || candidate.item.entry_id) === targetId,
+  );
+  if (!entry) return;
+  state.selected = entry;
+  renderQueue();
+  renderSelected();
 }
 
 function renderFilterChips() {
@@ -187,9 +218,21 @@ function renderTabs() {
       autoSelectFirst();
       renderTabs();
       renderQueue();
-      renderWorkbench(state.selected, refresh, showToast);
+      renderSelected();
+      if (tab === "activity") refreshPhase2Plan();
     };
   }
+}
+
+// Fetch the compact phase-2 plan (auto on Activity tab open + explicit refresh).
+async function refreshPhase2Plan() {
+  try {
+    state.phase2Plan = await getPhase2Plan();
+  } catch (error) {
+    state.phase2Plan = null;
+    showToast(`${t("error")}: ${error.message}`, { kind: "error" });
+  }
+  if (state.tab === "activity") renderQueue();
 }
 
 function renderStaleBanner() {
@@ -220,7 +263,7 @@ async function refresh() {
     }
     autoSelectFirst();
     renderQueue();
-    renderWorkbench(state.selected, refresh, showToast);
+    renderSelected();
   } catch (error) {
     showToast(`${t("error")}: ${error.message}`, { kind: "error" });
   }
@@ -283,7 +326,7 @@ function moveSelection(delta) {
   index = index < 0 ? 0 : Math.min(entries.length - 1, Math.max(0, index + delta));
   state.selected = entries[index];
   renderQueue();
-  renderWorkbench(state.selected, refresh, showToast);
+  renderSelected();
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +377,7 @@ function renderAll() {
   renderTabs();
   renderFilterChips();
   renderQueue();
-  renderWorkbench(state.selected, refresh, showToast);
+  renderSelected();
   renderStaleBanner();
 }
 

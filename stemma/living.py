@@ -15,6 +15,12 @@ Two state files live under ``state/`` and must never be committed
   Only masked matches and pre-validated reasons are stored, never plaintext
   living names.
 
+A third file, ``living_people.meta.json``, is a non-sensitive sidecar
+(GEDCOM mtime/size/SHA-256 + update timestamp + count) written by
+``from_tree(write=True)`` so :func:`living_status` can detect a stale
+registry without re-hashing the GEDCOM when its stat is unchanged.  It
+contains zero names or initials.
+
 All scan results expose masked names (``"J... D..."``) and snippet hashes
 only; plaintext names appear solely behind the explicit ``show=True`` opt-in.
 Matching is case-, accent-, particle- and newline-insensitive, decodes
@@ -37,18 +43,22 @@ from typing import Any
 from . import gedcom_redact
 from .config import StemmaConfig
 from .gedcom_model import parse_gedcom
+from .source_integrity import sha256_file
 from .state_io import atomic_write_json, file_lock, now_iso
 
 __all__ = [
     "ALLOWLIST_FILE",
     "LIVING_FILE",
+    "LIVING_META_FILE",
     "PARTICLES",
     "add_allowlist_entry",
     "add_living_person",
     "from_tree",
     "load_allowlist",
     "load_living_list",
+    "living_status",
     "mask_name",
+    "redact_living_text",
     "save_living_list",
     "scan_content",
     "scan_path_names",
@@ -58,6 +68,7 @@ __all__ = [
 ]
 
 LIVING_FILE = "living_people.json"
+LIVING_META_FILE = "living_people.meta.json"
 ALLOWLIST_FILE = "living_allowlist.json"
 PARTICLES = frozenset("de du des la le van der den von".split())
 
@@ -463,6 +474,7 @@ def add_living_person(
         "surname": surname,
         "full_name": full,
         "masked": mask_name(given, surname),
+        "source": "manual",
     }
     save_living_list([*entries, entry], config, state_dir=state_dir)
     return entry
@@ -489,6 +501,13 @@ def from_tree(
     ``write=True``; ``living_cutoff_years`` is authoritative, while
     ``min_parent_age``/``min_marriage_age`` and the parse flags come from the
     configuration when one is resolvable.
+
+    With ``write=True``, existing manual entries (``"source": "manual"`` or
+    legacy entries without an ``xref``) are preserved and win over
+    tree-derived duplicates (the GEDCOM ``xref`` is merged in when the manual
+    entry lacks one), and a non-sensitive ``living_people.meta.json``
+    sidecar (GEDCOM mtime/size/SHA-256, timestamp, count) is written
+    atomically next to the registry for :func:`living_status`.
     """
 
     cfg = _resolve_config(config) if config is not None else None
@@ -542,11 +561,188 @@ def from_tree(
         "path": None,
     }
     if write:
-        target = save_living_list(entries, cfg, state_dir=state_dir)
+        # Preserve manual entries (explicit "source": "manual" or legacy
+        # entries without an xref): they win over tree-derived duplicates.
+        merged = _merge_manual_entries(entries, load_living_list(cfg, state_dir=state_dir))
+        target = save_living_list(merged, cfg, state_dir=state_dir)
+        _write_meta_sidecar(target.with_name(LIVING_META_FILE), path, len(merged))
         result["written"] = True
         result["path"] = str(target)
-        result["entries"] = entries
+        result["entries"] = merged
+        result["count"] = len(merged)
+        result["people"] = [{"xref": entry.get("xref"), "masked": entry.get("masked", "")} for entry in merged]
     return result
+
+
+def _is_manual_entry(entry: Mapping[str, Any]) -> bool:
+    """Manual entries survive tree refreshes: explicit source or legacy no-xref."""
+
+    return entry.get("source") == "manual" or not entry.get("xref")
+
+
+def _merge_manual_entries(
+    tree_entries: Sequence[Mapping[str, Any]],
+    existing_entries: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge tree-derived entries with preserved manual entries.
+
+    Deduplication is by ``_normalize_snippet(full_name)``.  A manual entry
+    always wins over the tree entry for the same person (``"source":
+    "manual"`` is kept, and the GEDCOM ``xref`` is merged in when the manual
+    entry lacks one); among duplicate manual entries the first one wins.
+    """
+
+    merged: list[dict[str, Any]] = [dict(entry) for entry in tree_entries]
+    index_by_key: dict[str, int] = {}
+    for index, entry in enumerate(merged):
+        index_by_key.setdefault(_normalize_snippet(_entry_names(entry)[2]), index)
+    for existing in existing_entries:
+        if not _is_manual_entry(existing):
+            continue
+        manual = dict(existing)
+        key = _normalize_snippet(_entry_names(manual)[2])
+        if not key:
+            merged.append(manual)
+            continue
+        position = index_by_key.get(key)
+        if position is None:
+            index_by_key[key] = len(merged)
+            merged.append(manual)
+            continue
+        if _is_manual_entry(merged[position]):
+            continue  # the first manual entry wins among duplicates
+        if not manual.get("xref") and merged[position].get("xref"):
+            manual["xref"] = merged[position]["xref"]
+        manual.setdefault("source", "manual")
+        merged[position] = manual
+    return merged
+
+
+def _write_meta_sidecar(meta_path: Path, gedcom_path: Path, count: int) -> None:
+    """Atomically write the non-sensitive freshness sidecar (zero names)."""
+
+    st = gedcom_path.stat()
+    atomic_write_json(
+        meta_path,
+        {
+            "gedcom_mtime_ns": int(st.st_mtime_ns),
+            "gedcom_size": int(st.st_size),
+            "gedcom_sha256": sha256_file(gedcom_path),
+            "updated_at": now_iso(),
+            "count": int(count),
+        },
+    )
+
+
+def _status_gedcom_path(config: Any, state_dir: str | Path | None, state: Path) -> Path | None:
+    """Resolve the GEDCOM path for :func:`living_status` without raising."""
+
+    try:
+        if isinstance(config, StemmaConfig):
+            return config.gedcom_path
+        if config is not None:
+            return StemmaConfig.load(config, required=False).gedcom_path
+        if state_dir is not None:
+            raw_state = Path(state_dir).expanduser().resolve()
+            cfg = StemmaConfig.load(raw_state, required=False)
+            if cfg.config_file is not None:
+                return cfg.gedcom_path
+            root = raw_state.parent if raw_state.name == "state" else raw_state
+            return StemmaConfig(root=root, paths={"state": str(raw_state)}).gedcom_path
+        return StemmaConfig.load(None, required=False).gedcom_path
+    except Exception:
+        return None
+
+
+def living_status(config: Any = None, *, state_dir: str | Path | None = None) -> dict[str, Any]:
+    """Read-only freshness status of the living registry (zero names/initials).
+
+    ``count`` is ALWAYS read live from ``state/living_people.json`` — never
+    from the meta sidecar.  When the GEDCOM ``(st_mtime_ns, st_size)`` matches
+    the sidecar, the GEDCOM is NOT re-read or re-hashed; only a stat change
+    triggers a SHA-256 comparison.  Pure read-only: zero writes.
+    """
+
+    state = _state_dir(config, state_dir)
+    living_path = state / LIVING_FILE
+    if not living_path.is_file():
+        return {"exists": False, "count": 0, "stale": True, "updated_at": None, "reason": "missing"}
+    try:
+        count = len(_read_json_list(living_path))
+    except (OSError, ValueError):
+        return {"exists": True, "count": 0, "stale": True, "updated_at": None, "reason": "unreadable"}
+    meta: dict[str, Any] | None = None
+    meta_path = state / LIVING_META_FILE
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, ValueError):
+            meta = None
+    if meta is None:
+        return {"exists": True, "count": count, "stale": True, "updated_at": None, "reason": "meta_missing"}
+    updated_at = str(meta["updated_at"]) if meta.get("updated_at") else None
+    gedcom_path = _status_gedcom_path(config, state_dir, state)
+    if gedcom_path is None or not gedcom_path.is_file():
+        return {"exists": True, "count": count, "stale": True, "updated_at": updated_at, "reason": "gedcom_missing"}
+    try:
+        st = gedcom_path.stat()
+    except OSError:
+        return {"exists": True, "count": count, "stale": True, "updated_at": updated_at, "reason": "gedcom_missing"}
+    if (st.st_mtime_ns, st.st_size) == (meta.get("gedcom_mtime_ns"), meta.get("gedcom_size")):
+        # Stat unchanged: trust the sidecar, never re-read/re-hash the GEDCOM.
+        return {"exists": True, "count": count, "stale": False, "updated_at": updated_at, "reason": "ok"}
+    try:
+        digest = sha256_file(gedcom_path)
+    except OSError:
+        return {"exists": True, "count": count, "stale": True, "updated_at": updated_at, "reason": "gedcom_missing"}
+    if digest == meta.get("gedcom_sha256"):
+        return {"exists": True, "count": count, "stale": False, "updated_at": updated_at, "reason": "ok"}
+    return {"exists": True, "count": count, "stale": True, "updated_at": updated_at, "reason": "gedcom_changed"}
+
+
+def redact_living_text(text: str, *, config: Any = None, state_dir: str | Path | None = None) -> str:
+    """Return *text* with every living person's name replaced by its mask.
+
+    Overlap-safe: matches are sorted by ``(start, -end)`` so enclosing spans
+    come first; contained spans keep the enclosing mask, while truly
+    overlapping distinct masks are joined with ``" / "`` (unique labels, in
+    order).  The string is rebuilt once, left to right.  Returns *text*
+    unchanged when it is empty, the registry is empty, or nothing matches.
+    """
+
+    if not text:
+        return text
+    entries = load_living_list(config, state_dir=state_dir)
+    if not entries:
+        return text
+    matches = scan_text_for_living(text, entries)
+    if not matches:
+        return text
+    # scan_text_for_living offsets are into the escape-decoded text.
+    decoded = _decode_escapes(text)
+    ordered = sorted(matches, key=lambda match: (match["start"], -match["end"]))
+    intervals: list[list[Any]] = []  # [start, end, [unique masked labels]]
+    for match in ordered:
+        start, end, label = match["start"], match["end"], str(match["masked_match"])
+        if intervals and start < intervals[-1][1]:
+            top = intervals[-1]
+            if end <= top[1]:
+                continue  # contained span: keep the enclosing mask only
+            top[1] = end
+            if label not in top[2]:
+                top[2].append(label)
+            continue
+        intervals.append([start, end, [label]])
+    parts: list[str] = []
+    cursor = 0
+    for start, end, labels in intervals:
+        parts.append(decoded[cursor:start])
+        parts.append(" / ".join(labels))
+        cursor = end
+    parts.append(decoded[cursor:])
+    return "".join(parts)
 
 
 def scan_paths(

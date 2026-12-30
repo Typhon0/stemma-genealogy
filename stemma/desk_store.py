@@ -44,7 +44,7 @@ from .search_links import build_query, list_sites
 from .source_integrity import detect_mime_magic
 from .state_io import now_iso, read_jsonl
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_WHY = 320
 MAX_OPTIONS = 8
 MIN_OPTIONS = 2
@@ -58,7 +58,16 @@ _VERDICTS = ("found", "not-found", "blocked", "skipped")
 _PREFIXES = {"search": "S", "outreach": "O", "decision": "D", "lead": "L", "attachment": "A"}
 _SNAPSHOT_FIELDS = ("status", "answer_json", "taken_by", "taken_at", "parked_reason", "parked_until")
 
+_IMPORTED_KEYS_DDL = """
+    CREATE TABLE IF NOT EXISTS imported_keys (
+        key TEXT PRIMARY KEY,
+        item_id TEXT,
+        applied_at TEXT NOT NULL
+    )
+    """
+
 _SCHEMA_STATEMENTS = (
+    _IMPORTED_KEYS_DDL,
     """
     CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY,
@@ -180,12 +189,21 @@ def _check_version(conn: sqlite3.Connection) -> int:
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create the schema inside the caller's write transaction (idempotent)."""
+    """Create or migrate the schema inside the caller's write transaction (idempotent).
 
-    if _check_version(conn) == SCHEMA_VERSION:
+    v0 -> v2 creates every table fresh.  v1 -> v2 is strictly additive: the
+    ``imported_keys`` idempotency table is created and ``user_version`` bumped,
+    with zero data loss on existing items/messages/attachments/events.
+    """
+
+    version = _check_version(conn)
+    if version == SCHEMA_VERSION:
         return
-    for statement in _SCHEMA_STATEMENTS:
-        conn.execute(statement)
+    if version == 0:
+        for statement in _SCHEMA_STATEMENTS:
+            conn.execute(statement)
+    elif version == 1:
+        conn.execute(_IMPORTED_KEYS_DDL)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
 
@@ -1271,6 +1289,60 @@ def clean_attachments(
 
 
 # ---------------------------------------------------------------------------
+# Offline-import idempotency keys (schema v2)
+# ---------------------------------------------------------------------------
+
+
+def has_imported_key(
+    key: str,
+    *,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> bool:
+    """True when this offline-import idempotency key was already applied.
+
+    A v1 database (not yet migrated by any write) cannot hold imported keys,
+    so a missing table reads as ``False`` rather than raising.
+    """
+
+    key_text = str(key or "").strip()
+    if not key_text:
+        return False
+    with _reading(config, state_dir) as conn:
+        if conn is None:
+            return False
+        try:
+            row = conn.execute("SELECT 1 FROM imported_keys WHERE key = ?", (key_text,)).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None
+
+
+def record_imported_key(
+    key: str,
+    item_id: str,
+    *,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> bool:
+    """Record an offline-import key inside ``BEGIN IMMEDIATE``.
+
+    Returns ``True`` when the key was newly recorded, ``False`` when it was
+    already present (duplicate import — the caller must not re-apply).
+    """
+
+    key_text = str(key or "").strip()
+    if not key_text:
+        raise DeskError("imported key must be a non-empty string")
+    with _writing(config, state_dir) as conn:
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO imported_keys (key, item_id, applied_at) VALUES (?, ?, ?)",
+            (key_text, str(item_id or "").strip() or None, now_iso()),
+        )
+        return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
 # Read bridges
 # ---------------------------------------------------------------------------
 
@@ -1384,10 +1456,12 @@ def get_board_snapshot(
     """Unified read bridge: desk.db items + live HITL pauses + live arbitrations.
 
     ``hitl_pauses.jsonl`` and ``arbitration.jsonl`` are read directly from
-    their own append-only logs — never duplicated into SQLite.
+    their own append-only logs — never duplicated into SQLite.  Includes a
+    zero-PII ``living_status`` summary (``exists``/``stale``/``count``/
+    ``reason`` only); the read path never writes.
     """
 
-    from . import arbitration, hitl
+    from . import arbitration, hitl, living
 
     sd = _state_dir(config, state_dir)
     with _reading(config, state_dir) as conn:
@@ -1399,11 +1473,13 @@ def get_board_snapshot(
             rows = conn.execute(f"SELECT * FROM items{where} ORDER BY created_at DESC, id DESC").fetchall()
             items = [_enrich(conn, row) for row in rows]
             event_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+    living_summary = living.living_status(config=config, state_dir=sd)
     return {
         "items": items,
         "hitl_pauses": hitl.get_active_pauses(config=None, state_dir=sd),
         "arbitrations": arbitration.list_entries(config=None, state_dir=sd),
         "event_seq": event_seq,
+        "living_status": {key: living_summary.get(key) for key in ("exists", "stale", "count", "reason")},
     }
 
 
@@ -1428,7 +1504,7 @@ def get_inbox_view(
     ``who`` filters desk items to those created by or claimed by that person.
     """
 
-    from . import arbitration, hitl
+    from . import arbitration, hitl, living
 
     view_value = str(view or "inbox").strip()
     if view_value not in ("summary", "inbox", "open", "handoff"):
@@ -1463,12 +1539,14 @@ def get_inbox_view(
     open_arbitrations = arbitration.list_entries(config=None, state_dir=sd, status="open")
 
     if view_value == "summary":
+        living_summary = living.living_status(config=config, state_dir=sd)
         return {
             "view": "summary",
             **counts,
             "active_hitl_pauses": len(active_pauses),
             "open_arbitrations": len(open_arbitrations),
             "event_seq": event_seq,
+            "living_status": {key: living_summary.get(key) for key in ("exists", "stale", "count", "reason")},
         }
     if view_value == "open":
         return {
@@ -1552,11 +1630,13 @@ __all__ = [
     "get_board_snapshot",
     "get_inbox_view",
     "get_item",
+    "has_imported_key",
     "latest_event_seq",
     "list_attachments",
     "list_items",
     "mark_sent",
     "park_item",
+    "record_imported_key",
     "register_streamed_attachment",
     "reply_item",
     "take_item",

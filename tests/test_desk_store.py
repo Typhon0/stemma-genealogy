@@ -18,7 +18,7 @@ def test_user_version_and_wal_mode(config) -> None:
     desk_store.enqueue_search(site="geneanet", surname="Dupont", config=config)
     conn = sqlite3.connect(str(config.state_path / "desk.db"))
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     finally:
         conn.close()

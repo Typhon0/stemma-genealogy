@@ -8,7 +8,7 @@ in the loop at every promotion step.
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`1 core dependency (pyyaml)` · `557 offline tests` · `FastMCP stdio`
+`1 core dependency (pyyaml)` · `649 offline tests` · `FastMCP stdio`
 
 [Français](README.fr.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
 
@@ -36,6 +36,13 @@ Most genealogy scripts scrape first and ask questions later. Stemma inverts that
   `/internal/*` endpoints. `stemma desk demo` spins up an isolated synthetic
   demo; `stemma desk stop` shuts down cleanly; `stemma desk watch` streams
   change events as JSON lines.
+- **Paleography studio & offline answers (Lot 3).** Arbitration cards lazy-load
+  `canvas.js` (pan/zoom/deskew tilt, contrast/brightness/negative, blind reading
+  mode, pinned reference snippets, bbox highlight, sibling jumps) and
+  `stemma desk export --out sheet.html` produces a self-contained offline answer
+  sheet (crop-only data URIs, hash-pinned CSP, masked living-person warnings);
+  `stemma desk import reponses.json` re-applies answers idempotently through the
+  same validation as the live API (`desk.db` schema v2 `imported_keys`).
 - **Synthetic-safe by design.** The repo, tests, and templates use only fictional
   identities (`Jean Dupont`, `Marie Martin`, `Commune-Test`, `example.test`).
 
@@ -74,7 +81,7 @@ stemma index-check
 
 ```bash
 # Verify the framework itself
-uv run pytest        # 557 offline tests
+uv run pytest        # 649 offline tests
 uv run ruff check .
 ```
 
@@ -170,7 +177,7 @@ STEMMA_REPO_ROOT = "/path/to/your/stemma-repo"
 
 ## Tool & CLI Reference
 
-### MCP tools (18)
+### MCP tools (21)
 
 Annotations are read directly from `stemma/server.py`.
 
@@ -185,15 +192,31 @@ Annotations are read directly from `stemma/server.py`.
 | `hitl_status` | Active HITL pauses | true | false | true | false |
 | `matchid_search` | MatchID search (living-persons notice) | true | false | true | true |
 | `archive_policy` | Classify a portal host against the archive policy | true | false | true | false |
-| `claims_summary` | Event-sourced claims summary | true | false | true | false |
+| `claims_summary` | Event-sourced claims summary (`include_items` paginates + redacts living names) | true | false | true | false |
+| `claims_record` | Append claim evidence (`create`/`add_source`/`add_review`; never `set_status`) | false | false | false | false |
 | `search_links` | Pre-filled human search links (no network) | true | false | true | false |
 | `desk_enqueue` | Enqueue desk work: search/outreach/decision/word_crop | false | false | false | false |
 | `desk_inbox` | Read the human desk inbox (4 views) | true | false | true | false |
 | `desk_update` | Take / reply / close a desk item (never a verdict) | false | false | false | false |
+| `phase2_plan` | Compact host-path-free phase-2 plan + `plan_sha256` | true | false | true | false |
+| `phase2_apply` | Apply the plan (opt-in via `phase2.allow_mcp_apply`) | false | true | false | false |
 | `enhance_crop` | Create a verified act crop | false | false | false | false |
 | `registry_log` | Query / append registry entry | false | false | false | false |
 | `vision_screen` | Navigation-only page screen | false | false | false | true |
 | `vision_transcribe` | Transcribe a verified crop | false | false | false | true |
+
+### Workflow automation (phase 2 apply paths)
+
+A non-dry-run `phase2 apply` is authorized three ways, never by mutating the
+environment: `STEMMA_PHASE=2` (CI/scripts), an interactive TTY confirmation
+(`stemma phase2 apply --no-dry-run` prints the plan and asks
+`Apply these N changes? [y/N]`), or an explicit opt-in — the Human Desk
+`POST /api/phase2-apply` (session + CSRF + matching `plan_sha256`) or the MCP
+`phase2_apply` tool (requires `phase2.allow_mcp_apply: true`). After a
+committed GEDCOM write, the living-person registry refreshes automatically
+(manual entries are preserved); a refresh failure is a warning, never a
+rollback. `stemma desk service install` renders a systemd `--user` unit
+(no `ExecStop`: SIGTERM stops the desk lock-free).
 
 ### CLI commands (26)
 
@@ -211,7 +234,7 @@ Annotations are read directly from `stemma/server.py`.
 | `budget` | Manage the vision budget (`init`/`status`/`extend`) |
 | `hitl` | Inspect or resolve HITL pauses (`status`/`resolve`) |
 | `arbitration` | Manage reading arbitration (`list`/`add`/`resolve`) |
-| `phase2` | Plan or apply a guarded phase-2 manifest (`plan`/`apply`) |
+| `phase2` | Plan or apply a guarded phase-2 manifest (`plan`/`apply`; non-dry-run asks for TTY confirmation outside phase 2) |
 | `audit-staged` | Audit explicit Git staged paths |
 | `sas` | Staging-only storage actions (`purge`) |
 | `mcp` | Run the FastMCP stdio server |
@@ -224,7 +247,7 @@ Annotations are read directly from `stemma/server.py`.
 | `text-check` | Audit external text for invisible/bidi/encoded chars |
 | `gedcom-redact` | Redact living people from a GEDCOM export |
 | `living` | Living-person privacy guards (`from-tree`/`scan`/`allow`) |
-| `desk` | Human desk queue (`ask`/`decide`/`build`/`sites`/`inbox`/`list`/`take`/`reply`/`close`/`park`/`unpark`/`clean`) + Lot 2 server (`open`/`stop`/`watch`/`demo`) |
+| `desk` | Human desk queue (`ask`/`decide`/`build`/`sites`/`inbox`/`list`/`take`/`reply`/`close`/`park`/`unpark`/`clean`) + Lot 2 server (`open`/`stop`/`watch`/`demo`) + Lot 3 offline (`export`/`import`) + systemd user service (`service install|status|uninstall`) |
 
 ## Configuration (`stemma.yaml` & environment variables)
 
@@ -255,6 +278,7 @@ Annotations are read directly from `stemma/server.py`.
 | `connectors` | `min_delay_s` | `1.5` |
 | `connectors` | `policy_overrides` | `{}` (host → status override, beats curated policy) |
 | `registry` | `require_positive_control` | `true` in the template (code default `false`); a `verified_empty` claim then needs a verifiable `positive_control` |
+| `phase2` | `allow_mcp_apply` | `false` (opt-in: lets the MCP `phase2_apply` tool write) |
 | `vision` | `backend` / `effort_locked` | `openai` / `low` |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full module and state-file
@@ -287,7 +311,7 @@ reference.
 stemma/
 ├── stemma/              # Core package
 │   ├── cli.py           # argparse CLI (26 subcommands)
-│   ├── server.py        # FastMCP stdio server (18 tools)
+│   ├── server.py        # FastMCP stdio server (21 tools)
 │   ├── config.py        # StemmaConfig, RepoGuard, env/dotenv
 │   ├── gedcom_model.py  # Strict GEDCOM 5.5.1 parser + audits
 │   ├── dates.py         # Republican calendar, date parsing
@@ -300,7 +324,10 @@ stemma/
 │   ├── state_io.py      # file_lock, atomic_write_json, append_jsonl
 │   ├── hitl.py          # Human-in-the-loop pauses
 │   ├── arbitration.py   # Append-only Vxx-Cxx arbitration (reading + word_crop)
-│   ├── desk_store.py    # Human desk queue: SQLite WAL store (state/desk.db)
+│   ├── desk_store.py    # Human desk queue: SQLite WAL store (state/desk.db, schema v2)
+│   ├── desk_server.py   # Loopback HTTP/SSE server (127.0.0.1 only, Lot 2)
+│   ├── desk_export.py   # Offline HTML export + idempotent import (Lot 3)
+│   ├── desk_demo.py     # Synthetic demo seed (fictional identities only)
 │   ├── registry.py      # Purged-register registry + positive control
 │   ├── sas.py           # Staging-only recoverable purge
 │   ├── archive_policy.py # Curated host policy (allow/human_only/locked)
@@ -314,7 +341,7 @@ stemma/
 │   └── connectors/      # _http, _portal, _sanitize, iiif, ad02, ad60,
 │                        # agatha, matchid, refusals, throttle, cdp
 │       └── _cdp/        # cdp.mjs (zero-npm Node bridge)
-├── tests/               # 557 offline tests
+├── tests/               # 649 offline tests
 ├── evals/               # 13 synthetic scenarios
 ├── template/            # stemma init scaffold (synthetic fixtures)
 ├── skills/              # Research-workflow skill (EN/FR)
@@ -340,7 +367,7 @@ full policy. In short:
 ## Development
 
 ```bash
-uv run pytest                         # full offline suite (557 tests)
+uv run pytest                         # full offline suite (649 tests)
 uv run ruff check .                   # lint
 # Core-only import check (no optional extras):
 uv sync && uv run python -c "import stemma"

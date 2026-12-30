@@ -26,6 +26,12 @@ connectors:
 #   lang: "fr"
 #   max_upload_mb: 25
 #   keep_files_days: 30
+#   host: "127.0.0.1"   # bind address; "0.0.0.0" exposes the desk on the LAN
+#   auth: "ticket"      # "ticket" (2-min single-use ticket, default) | "none" (no auth)
+#   allowed_hosts: []   # extra hostnames (no port) allowed in Host/Origin, e.g. ["devbox.local"]
+# Optional phase-2 apply controls (default: MCP apply disabled).
+# phase2:
+#   allow_mcp_apply: false   # true lets the MCP phase2_apply tool write (opt-in)
 registry:
   require_positive_control: true
 gedcom:

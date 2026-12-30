@@ -72,6 +72,15 @@ Jean Dupont, Marie Martin et Commune-Test.
   serveur via des endpoints `/internal/*` protégés par jeton. `stemma desk
   demo` lance une démo synthétique isolée ; `stemma desk stop` arrête
   proprement ; `stemma desk watch` diffuse les changements en lignes JSON.
+- **Studio de paléographie & réponses hors ligne (Lot 3).** Les cartes
+d'arbitrage chargent à la demande `canvas.js` (pan/zoom/inclinaison, contraste/
+luminosité/négatif, mode lecture aveugle, extraits épinglés, surbrillance de la
+boîte englobante, sauts entre entrées sœurs) et `stemma desk export --out
+feuille.html` produit une feuille de réponses hors ligne autonome (data URI
+limitées aux crops, CSP épinglée par hash SHA-256, avertissements personnes
+vivantes masqués) ; `stemma desk import reponses.json` réapplique les réponses
+de façon idempotente via les mêmes validations que l'API live (schéma v2 de
+`desk.db`, table `imported_keys`).
 
 La phase 1 est une transcription littérale. Avant de clore un acte, couvrez
 l’officier, les signatures et la continuation. Les lectures concurrentes sont
@@ -90,8 +99,17 @@ stemma-mcp
 stemma mcp
 ```
 
-Le serveur stdio expose 18 outils compacts et paginés. Les sélecteurs
+Le serveur stdio expose 21 outils compacts et paginés. Les sélecteurs
 privilégiés de moteur, crop, budget, phase et effort ne sont pas des paramètres
 d’outils. Sans l’extra, le message est `Install stemma[mcp]`.
+
+Parmi eux : `claims_record` (preuves de claims — `create`/`add_source`/
+`add_review`, jamais `set_status`), `phase2_plan` (plan compact sans chemins
+hôte) et `phase2_apply` (désactivé par défaut ; opt-in `phase2.allow_mcp_apply:
+true`). Un `phase2 apply --no-dry-run` hors phase 2 demande une confirmation
+interactive sur TTY ; après une écriture GEDCOM commitée, le registre des
+personnes vivantes est rafraîchi automatiquement (les entrées manuelles sont
+préservées). `stemma desk service install` installe un service systemd
+`--user` (arrêt lock-free par SIGTERM, sans `ExecStop`).
 
 Voir `skills/stemma-genealogie/SKILL.fr.md` pour le workflow de recherche.

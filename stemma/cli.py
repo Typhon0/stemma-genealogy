@@ -14,6 +14,36 @@ def _add_root(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--root", dest="root_override", default=argparse.SUPPRESS, help="Repository root")
 
 
+def _add_desk_access_flags(parser: argparse.ArgumentParser) -> None:
+    """Opt-in LAN / no-ticket controls for ``desk open`` and ``desk demo``."""
+
+    parser.add_argument("--host", default=None, help="Bind host (default: cfg.desk.host or 127.0.0.1)")
+    parser.add_argument("--no-ticket", action="store_true", help="Disable ticket authentication (auth=none)")
+    parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=None,
+        metavar="HOST",
+        help="Extra hostname (no port) allowed in Host/Origin (repeatable)",
+    )
+    parser.add_argument(
+        "--lan",
+        action="store_true",
+        help="Shorthand for --host 0.0.0.0 --no-ticket (warns: no authentication on the LAN)",
+    )
+
+
+def _desk_access_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve --lan / --host / --no-ticket / --allow-host into desk_server kwargs.
+
+    ``None`` values mean "not passed" so cfg.desk defaults apply downstream.
+    """
+
+    host = args.host or ("0.0.0.0" if args.lan else None)
+    auth = "none" if (args.no_ticket or args.lan) else None
+    return {"host": host, "auth": auth, "allowed_hosts": args.allow_host}
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="stemma", description="Stemma genealogy research framework")
     parser.add_argument("--root", default=None, help="Repository root (or set STEMMA_REPO_ROOT)")
@@ -407,6 +437,7 @@ def _parser() -> argparse.ArgumentParser:
     desk_open.add_argument("--port", type=int, default=None, help="Port (default: cfg.desk.port or 8865)")
     desk_open.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser")
     desk_open.add_argument("--background", action="store_true", help="Detach the server and return immediately")
+    _add_desk_access_flags(desk_open)
     _add_root(desk_open)
 
     desk_stop = desk_sub.add_parser("stop", help="Stop a running Human Desk server")
@@ -420,7 +451,33 @@ def _parser() -> argparse.ArgumentParser:
     desk_demo = desk_sub.add_parser("demo", help="Run the Human Desk with synthetic demo data")
     desk_demo.add_argument("--port", type=int, default=None)
     desk_demo.add_argument("--no-browser", action="store_true")
+    _add_desk_access_flags(desk_demo)
     _add_root(desk_demo)
+
+    desk_export = desk_sub.add_parser("export", help="Export a self-contained offline HTML answer sheet")
+    desk_export.add_argument("--out", required=True, help="Output HTML path")
+    _add_root(desk_export)
+
+    desk_import = desk_sub.add_parser("import", help="Import offline answers (reponses.json); '-' reads stdin")
+    desk_import.add_argument("file", help="reponses.json path, or '-' for stdin")
+    _add_root(desk_import)
+
+    desk_service = desk_sub.add_parser("service", help="Manage a systemd --user service for the Human Desk")
+    desk_service_sub = desk_service.add_subparsers(dest="service_command", required=True)
+    desk_service_install = desk_service_sub.add_parser("install", help="Install the user unit file")
+    desk_service_install.add_argument("--name", default="stemma-desk", help="Unit name (default: stemma-desk)")
+    desk_service_install.add_argument("--port", type=int, default=None, help="Port (default: cfg.desk.port or 8865)")
+    desk_service_install.add_argument("--enable", action="store_true", help="Run daemon-reload + enable --now")
+    desk_service_install.add_argument("--dry-run", action="store_true", help="Print the unit without writing")
+    _add_desk_access_flags(desk_service_install)
+    _add_root(desk_service_install)
+    desk_service_status = desk_service_sub.add_parser("status", help="Show systemctl --user status (read-only)")
+    desk_service_status.add_argument("--name", default="stemma-desk", help="Unit name (default: stemma-desk)")
+    _add_root(desk_service_status)
+    desk_service_uninstall = desk_service_sub.add_parser("uninstall", help="Disable + remove the user unit")
+    desk_service_uninstall.add_argument("--name", default="stemma-desk", help="Unit name (default: stemma-desk)")
+    desk_service_uninstall.add_argument("--dry-run", action="store_true", help="Report without removing")
+    _add_root(desk_service_uninstall)
     return parser
 
 
@@ -628,6 +685,45 @@ def _desk_watch(cfg: Any, *, once: bool, interval: float) -> dict[str, Any]:
     return last
 
 
+_PHASE2_CONFIRM_ANSWERS = frozenset({"y", "yes", "o", "oui"})
+
+
+def _phase2_apply_confirmed(cfg: Any, args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    """Non-dry-run ``phase2 apply``: direct in phase 2, TTY confirmation, else refuse.
+
+    - ``STEMMA_PHASE=2``: run directly (CI/scripts stay 100% compatible).
+    - Interactive TTY: print the plan summary and ask for explicit confirmation.
+    - Otherwise: refuse with the existing ``apply_phase2`` error message.
+    """
+
+    from .config import RepoGuard
+    from .phase2 import apply_phase2, plan_phase2
+
+    if RepoGuard.active_phase() == 2:
+        return apply_phase2(cfg, args.manifest, dry_run=False, atomic=not args.no_atomic), 0
+    if not sys.stdin.isatty():
+        # No TTY and not phase 2: apply_phase2 raises the existing Phase2Error.
+        return apply_phase2(cfg, args.manifest, dry_run=False, atomic=not args.no_atomic), 0
+    if args.manifest:
+        plan = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    else:
+        plan = plan_phase2(cfg)
+    files = plan.get("files", []) if isinstance(plan, dict) else []
+    for file in files:
+        if isinstance(file, dict):
+            print(f"  {file.get('destination', '?')}  {str(file.get('sha256', ''))[:12]}")
+    for warning in plan.get("warnings", []) or []:
+        print(f"  warning: {warning}")
+    try:
+        answer = input(f"Apply these {len(files)} changes? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().casefold() not in _PHASE2_CONFIRM_ANSWERS:
+        return {"aborted": True, "applied": [], "file_count": 0}, 0
+    result = apply_phase2(cfg, args.manifest, dry_run=False, atomic=not args.no_atomic, _authorized_by="cli_tty")
+    return result, 0
+
+
 def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
     command = args.command
     if command == "init":
@@ -742,7 +838,9 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
 
                 atomic_write_json(args.output, manifest)
             return manifest, 0
-        return apply_phase2(cfg, args.manifest, dry_run=not args.no_dry_run, atomic=not args.no_atomic), 0
+        if args.no_dry_run:
+            return _phase2_apply_confirmed(cfg, args)
+        return apply_phase2(cfg, args.manifest, dry_run=True, atomic=not args.no_atomic), 0
     if command == "audit-staged":
         from .phase2 import audit_staged
 
@@ -1098,6 +1196,7 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
                 port=args.port,
                 background=args.background,
                 open_browser=not args.no_browser,
+                **_desk_access_args(args),
             )
             return result, 0
         if args.desk_command == "stop":
@@ -1110,8 +1209,40 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
         if args.desk_command == "demo":
             from .desk_demo import run_demo
 
-            summary = run_demo(port=args.port, open_browser=not args.no_browser)
+            summary = run_demo(port=args.port, open_browser=not args.no_browser, **_desk_access_args(args))
             return summary, 0
+        if args.desk_command == "export":
+            from .desk_export import export_offline_html
+
+            return export_offline_html(args.out, config=cfg), 0
+        if args.desk_command == "import":
+            from .desk_export import import_offline_answers
+
+            source = sys.stdin.read() if args.file == "-" else args.file
+            result = import_offline_answers(source, config=cfg)
+            return result, 1 if result["refused"] else 0
+        if args.desk_command == "service":
+            from . import desk_service
+
+            if args.service_command == "install":
+                port = args.port if args.port is not None else int(cfg.desk.get("port", 8865))
+                return (
+                    desk_service.install_unit(
+                        repo_root=cfg.root,
+                        name=args.name,
+                        port=port,
+                        host=args.host,
+                        no_ticket=bool(args.no_ticket),
+                        allow_hosts=args.allow_host,
+                        lan=bool(args.lan),
+                        enable=bool(args.enable),
+                        dry_run=bool(args.dry_run),
+                    ),
+                    0,
+                )
+            if args.service_command == "status":
+                return desk_service.service_status(args.name), 0
+            return desk_service.uninstall_unit(args.name, dry_run=bool(args.dry_run)), 0
         return (
             desk_store.clean_attachments(
                 older_than_days=args.older_than,

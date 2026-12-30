@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from . import living
 from .arbitration import resolved_entries
@@ -170,6 +170,61 @@ def plan_phase2(config: Any) -> dict[str, Any]:
     }
 
 
+_COMPACT_FILE_KEYS = ("staged_path", "destination", "sha256", "size_bytes", "allowed", "destination_existed")
+
+# Non-dry-run apply authorizers beyond STEMMA_PHASE=2 (never mutates os.environ).
+_APPLY_AUTHORIZERS = frozenset({"cli_tty", "human_desk", "mcp_opt_in"})
+
+
+def scrub_host_paths(value: Any, *roots: str) -> Any:
+    """Recursively remove absolute host-path prefixes from strings in *value*."""
+
+    if isinstance(value, str):
+        scrubbed = value
+        for root in sorted((str(item) for item in roots if item), key=len, reverse=True):
+            scrubbed = scrubbed.replace(root, "")
+        return scrubbed
+    if isinstance(value, Mapping):
+        return {key: scrub_host_paths(item, *roots) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub_host_paths(item, *roots) for item in value]
+    return value
+
+
+def compact_phase2_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a host-path-free, deterministic summary of a phase-2 plan.
+
+    Absolute host paths (``source``, ``root``, ``staging_root``) are omitted
+    and scrubbed from every warning string, so the result is safe to expose
+    through MCP tools and the Human Desk HTTP API.  ``plan_sha256`` is a
+    deterministic digest of the compact files + warnings payload: recomputing
+    the plan and comparing digests detects any staging change between a
+    plan read and an apply confirmation.
+    """
+
+    root = str(plan.get("root", "") or "")
+    staging_root = str(plan.get("staging_root", "") or "")
+    files = [
+        {key: file.get(key) for key in _COMPACT_FILE_KEYS}
+        for file in plan.get("files", [])
+        if isinstance(file, Mapping)
+    ]
+    files.sort(key=lambda file: (str(file.get("staged_path", "")), str(file.get("destination", ""))))
+    warnings = [
+        scrub_host_paths(str(warning), staging_root, root) for warning in plan.get("warnings", []) or []
+    ]
+    payload = json.dumps({"files": files, "warnings": warnings}, sort_keys=True, separators=(",", ":"))
+    blocked_count = sum(1 for file in files if not file.get("allowed", True))
+    return {
+        "files": files,
+        "warnings": warnings,
+        "arbitration_count": len(plan.get("arbitration") or []),
+        "ready_count": len(files) - blocked_count,
+        "blocked_count": blocked_count,
+        "plan_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+    }
+
+
 def _load_manifest(config: StemmaConfig, manifest: dict[str, Any] | str | Path | None) -> dict[str, Any]:
     if manifest is None:
         return plan_phase2(config)
@@ -279,6 +334,7 @@ def apply_phase2(
     manifest: dict[str, Any] | str | Path | None = None,
     dry_run: bool = True,
     atomic: bool = True,
+    _authorized_by: str | None = None,
 ) -> dict[str, Any]:
     """Verify and apply explicit manifest files, with rollback on failure.
 
@@ -286,11 +342,15 @@ def apply_phase2(
     hashes and planned destination preconditions (``destination_existed`` /
     ``destination_sha256``) are re-verified under the lock so a change
     between planning and applying (TOCTOU) raises :class:`Phase2Error`.
+
+    Non-dry-run applies require ``STEMMA_PHASE=2`` OR an explicit
+    ``_authorized_by`` authorizer (``cli_tty`` / ``human_desk`` /
+    ``mcp_opt_in``) — the environment is never mutated to grant authorization.
     """
 
     cfg = _config(config)
     guard = RepoGuard(cfg)
-    if not dry_run and guard.active_phase() != 2:
+    if not dry_run and _authorized_by not in _APPLY_AUTHORIZERS and guard.active_phase() != 2:
         raise Phase2Error("Non-dry-run phase2 apply requires STEMMA_PHASE=2")
     with file_lock(cfg.state_path / "phase2.lock"):
         return _apply_phase2_locked(cfg, guard, manifest, dry_run, atomic)
@@ -396,7 +456,7 @@ def _apply_phase2_locked(
             except OSError as rollback_exc:
                 rollback_errors.append(str(rollback_exc))
         raise Phase2Error(f"Phase2 apply failed; rollback attempted: {exc}; {rollback_errors}") from exc
-    return {
+    result = {
         "dry_run": False,
         "valid": True,
         "applied": [item["path"] for item in applied],
@@ -406,6 +466,36 @@ def _apply_phase2_locked(
         "file_count": len(applied),
         "warnings": warnings,
     }
+    _refresh_living_after_commit(cfg, result, applied)
+    return result
+
+
+def _refresh_living_after_commit(
+    cfg: StemmaConfig,
+    result: dict[str, Any],
+    applied: list[dict[str, Any]],
+) -> None:
+    """Refresh the living registry after a committed GEDCOM write.
+
+    Runs ONLY after the write committed (no rollback happened) and only when
+    a written destination resolves to ``cfg.gedcom_path``.  A refresh failure
+    is recorded as a warning — it never fails or rolls back the committed
+    apply.
+    """
+
+    gedcom_path = cfg.gedcom_path.resolve()
+    if not any(Path(item["path"]).resolve() == gedcom_path for item in applied):
+        return
+    if not (cfg.state_path / living.LIVING_FILE).exists():
+        result.setdefault("warnings", []).append("living_registry_missing")
+        return
+    try:
+        refreshed = living.from_tree(cfg.gedcom_path, write=True, config=cfg)
+        result["living_refreshed"] = True
+        result["living_count"] = refreshed["count"]
+    except Exception as exc:
+        result["living_refreshed"] = False
+        result.setdefault("warnings", []).append(f"living_refresh_failed: {exc}")
 
 
 def _git_staged_paths(config: StemmaConfig) -> list[str]:
@@ -629,4 +719,4 @@ def audit_staged(
     }
 
 
-__all__ = ["Phase2Error", "apply_phase2", "audit_staged", "plan_phase2"]
+__all__ = ["Phase2Error", "apply_phase2", "audit_staged", "compact_phase2_plan", "plan_phase2", "scrub_host_paths"]

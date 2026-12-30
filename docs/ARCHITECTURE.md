@@ -45,7 +45,7 @@ Stemma has exactly **two** trust boundaries; everything else is defense in depth
 | --- | --- |
 | `__init__.py` | `__version__ = "0.2.0"` |
 | `cli.py` | argparse CLI, 26 subcommands, deliberately lazy optional imports |
-| `server.py` | FastMCP stdio server, 18 tools, `ToolAnnotations`, `_assert_symlink_safe` |
+| `server.py` | FastMCP stdio server, 21 tools, `ToolAnnotations`, `_assert_symlink_safe`; Lot 3 adds `claims_record` (strict per-action allowlist, `text_path` confined to `sources/`+`staging/`, `add_review` forces `kind="ai"`), `claims_summary(include_items=…)` (paginated, living-redacted), `phase2_plan` (host-path-free) and `phase2_apply` (opt-in `phase2.allow_mcp_apply`, `plan_sha256` anti-TOCTOU) |
 | `config.py` | `StemmaConfig`, `RepoGuard`, `RepoGuardError`, `ConfigError`, `DEFAULT_PATHS`, `USER_AGENT`, env/dotenv loading |
 | `gedcom_model.py` | Strict GEDCOM 5.5.1 parser; `check`/`audit`, `biological_audit`, `event_evidence`, `possibly_living`, Tarjan SCC + implex, `semantic_diff`, `lint_stale`, `stats`, `query` |
 | `dates.py` | GEDCOM date parsing, Republican `convert_republican_date`/`detect_republican_date`, ambiguous-numeric + `BET`/`FROM` range handling |
@@ -53,15 +53,17 @@ Stemma has exactly **two** trust boundaries; everything else is defense in depth
 | `vision.py` | `vision_screen` / `vision_transcribe`, `validate_reading`, `PROMOTABLE_KEYS`, backends (`openai`, `agy`) |
 | `vision_budget.py` | `VisionBudget` two-phase `reserve`/`finalize`, `DEFAULT_CEILINGS`, quota snapshots |
 | `index_check.py` | `check_index`, `parse_index`, `init_tombstones`, FR/EN key maps, tombstone enforcement |
-| `phase2.py` | `plan_phase2`, `apply_phase2`, `audit_staged`, `Phase2Error` |
+| `phase2.py` | `plan_phase2`, `apply_phase2`, `audit_staged`, `compact_phase2_plan` (host-path-free deterministic `plan_sha256`), `scrub_host_paths`, `Phase2Error`; non-dry-run apply authorized by `STEMMA_PHASE=2` or `_authorized_by` (`cli_tty`/`human_desk`/`mcp_opt_in`); after a committed GEDCOM write, refreshes the living registry (failure → warning, never a rollback) |
 | `source_integrity.py` | `SourceLocator`, magic-byte/MIME validation, no-clobber writes, `O_NOFOLLOW`, PNG/JPEG truncation, independence groups, `sha256_file` |
 | `state_io.py` | `file_lock`, `atomic_write_json`, `atomic_write_text`, `append_jsonl`, `read_jsonl`, `locked_jsonl_transaction`, `now_iso` |
 | `hitl.py` | `HitlPauseError`, `record_pause`, `resolve_pause`, active-pause reconstruction |
 | `arbitration.py` | Append-only `Vxx-Cxx` arbitration (`add`/`list`/`resolve`); Lot 1 `word_crop` kind: validated bbox, image SHA-256 pinning, IIIF `pct:` regions via `connectors.iiif.build_word_annotation`, uncertainty-markup `line_text`, lazy Pillow crops, `image_changed` resolve guard |
-| `desk_store.py` | Human desk queue: pure-stdlib SQLite WAL store (`state/desk.db`, `user_version=1`, `BEGIN IMMEDIATE` writes, prefixed IDs `S/O/D/L###`); items, messages, attachments, events; undoable verdicts; read bridges aggregating live JSONL logs; `register_streamed_attachment` for zero-RAM HTTP uploads |
-| `desk_server.py` | Lot 2 loopback HTTP/SSE server (pure stdlib, `127.0.0.1` only): one-time 2-min tickets → HMAC-signed 12 h session cookies (RAM-only key), CLI-only `/internal/ticket` + `/internal/shutdown` (control token, no `Origin`), strict `Host` allowlist, browser POSTs require exact `Origin` + `X-Desk: 1`, static CSP (zero inline script), sandboxed file routes with magic-byte inline allowlist, streamed raw-binary uploads (no multipart), cross-process SSE via WAL `MAX(seq)` + JSONL `(mtime_ns, size)` stamps, `desk-runtime.json` (0o600) lifecycle, `code_mark()` stale detection |
+| `desk_store.py` | Human desk queue: pure-stdlib SQLite WAL store (`state/desk.db`, `user_version=2`, `BEGIN IMMEDIATE` writes, prefixed IDs `S/O/D/L###`); items, messages, attachments, events; undoable verdicts; read bridges aggregating live JSONL logs; `register_streamed_attachment` for zero-RAM HTTP uploads; schema v2 adds the `imported_keys` idempotency table (additive v1→v2 migration) with `has_imported_key`/`record_imported_key` |
+| `desk_server.py` | Lot 2 loopback HTTP/SSE server (pure stdlib, `127.0.0.1` only): one-time 2-min tickets → HMAC-signed 12 h session cookies (RAM-only key), CLI-only `/internal/ticket` + `/internal/shutdown` (control token, no `Origin`), strict `Host` allowlist, browser POSTs require exact `Origin` + `X-Desk: 1`, static CSP (zero inline script), sandboxed file routes with magic-byte inline allowlist, streamed raw-binary uploads (no multipart), cross-process SSE via WAL `MAX(seq)` + JSONL `(mtime_ns, size)` stamps, `desk-runtime.json` (0o600) lifecycle, `code_mark()` stale detection; Lot 3: lock-free `SIGTERM` (handler only sets `_stop_requested`, `service_actions()` dispatches), `GET /api/phase2-plan` + `POST /api/phase2-apply` (CSRF + `plan_sha256`, zero host paths) |
+| `desk_service.py` | Lot 3 systemd `--user` helper (pure stdlib): strict unit-name validation, `%`→`%%` + space quoting on `WorkingDirectory`/`ExecStart`, `network-online.target` for fixed IPs, atomic install, `enable --now` only on explicit opt-in, linger warning, `XDG_CONFIG_HOME` aware; NO `ExecStop` (SIGTERM stops the desk lock-free) |
 | `desk_demo.py` | Lot 2 synthetic demo mode: isolated `tempfile.mkdtemp` state dir, fictional identities only (`Jean Dupont`, `Marie Martin`, `Commune-Test`, `example.test`), on-the-fly synthetic scan (Pillow PNG or ~15-line SVG fallback, zero committed binaries) |
-| `desk_ui/` | Lot 2 native ES-module SPA (zero build step, zero innerHTML/eval/inline script): `index.html` static shell, `style.css` (light/dark via custom properties + `prefers-color-scheme`, responsive, `prefers-reduced-motion`), `dom.js` (`el()` via `createElement`/`textContent`/`replaceChildren`, `safeHttpsUrl()`), `i18n.js` (fr/en, `localStorage` lang only), `api.js` (fetch wrapper, SSE with polling fallback), `views.js` (3 tabs: decisions/HITL/arbitration, searches, activity), `app.js` (bootstrap, keyboard `J`/`K`/`1-9`/`Cmd+Enter`/`Escape`, 7 s undo toast on desk.db mutations only) |
+| `desk_export.py` | Lot 3 offline HTML export & idempotent import (pure stdlib): crop-only data-URI embedding (500 KiB cap, symlink-refusing `O_NOFOLLOW` reads, raster magic bytes, never full-page scans), dedicated CSP pinning the single inline script by exact SHA-256 (`default-src 'none'; connect-src 'none'; img-src data:`), masked-only living-person advisory scan, atomic `O_NOFOLLOW` writes; `import_offline_answers` re-applies `reponses.json` rows through the live validation functions guarded by `imported_keys` (500-row cap, per-row `refused` collection) |
+| `desk_ui/` | Lot 2+3 native ES-module SPA (zero build step, zero innerHTML/eval/inline script/style): `index.html` static shell, `style.css` (light/dark via custom properties + `prefers-color-scheme`, responsive, `prefers-reduced-motion`), `dom.js` (`el()` via `createElement`/`textContent`/`replaceChildren`, `safeHttpsUrl()`), `i18n.js` (fr/en, `localStorage` lang + blind-mode pref only), `api.js` (fetch wrapper, SSE with polling fallback), `views.js` (3 tabs: decisions/HITL/arbitration, searches, activity; in-page confirm modal replacing `window.confirm`; lazy `import("./canvas.js")` on arbitration cards), `canvas.js` (Lot 3 paleography studio, lazy-loaded: pan/zoom/pinch, ±15° deskew tilt, contrast/brightness/negative pixel pass on a working copy, blind reading mode masking `[?...]`/`[a|b]` tokens until independent input, max 4 pinned viewport snippets, bbox corner brackets for normalized/pixel units, sibling-entry jump chips, fetch-first raster-MIME-checked scan loading with clean fallback), `app.js` (bootstrap, keyboard `J`/`K`/`1-9`/`Cmd+Enter`/`Escape`, 7 s undo toast on desk.db mutations only, sibling-jump selection) |
 | `registry.py` | Purged-register registry (`query_registry`, `add_registry_entry`); `verified_empty` guarded by `require_positive_control` with verifiable `positive_control` (`query`/`matched`/`evidence_ref`) |
 | `sas.py` | `purge_staging` — staging-only, recoverable purge |
 | `archive_policy.py` | Curated host policy (`allow`/`human_only`/`locked`) from `data/archives_policy.json` plus `connectors.policy_overrides`; reads `state/hitl_pauses.jsonl` read-only |
@@ -69,7 +71,7 @@ Stemma has exactly **two** trust boundaries; everything else is defense in depth
 | `reading_qa.py` | Reading QA: register order checks, protected-token diffs (`diff_protected_tokens`), blind-reader paleography benchmarks |
 | `claims.py` | Event-sourced claims in `state/claims.jsonl`; `project_claims` reconstructs state from the append-only log; exact multi-segment quote verification against confined transcripts; persistent `refuted` |
 | `identity.py` | Archive-tuned, transparent identity resolution scoring (`score_identity`, `rank_candidates`) |
-| `living.py` | Living-person privacy guards: masked registry (`living_people.json`), snippet-hash allowlist (`living_allowlist.json`), leak scanning |
+| `living.py` | Living-person privacy guards: masked registry (`living_people.json`), snippet-hash allowlist (`living_allowlist.json`), leak scanning; Lot 3: manual entries (`"source": "manual"` or legacy no-`xref`) survive `from_tree(write=True)` and win over tree duplicates (xref merged), non-sensitive `living_people.meta.json` sidecar, `living_status()` (stat-first freshness, zero PII), `redact_living_text()` (overlap-safe mask merging) |
 | `gedcom_redact.py` | Privacy-preserving GEDCOM redaction: skeleton records for living people, fixed-point `latest_birth_year` DAG propagation, homonym-safe post-export self-audit |
 
 ### `stemma/connectors/`
@@ -105,7 +107,7 @@ All workflow state is written under `state/` (configurable via `paths.state`).
 | `hitl_pauses.jsonl` | `hitl.py` | Append-only HITL pause + resolution log |
 | `arbitration.jsonl` | `arbitration.py` | Append-only `Vxx-Cxx` arbitration entries |
 | `arbitration-crops/` | `arbitration.py` | Lazy Pillow word + line-strip crops for `word_crop` entries |
-| `desk.db` (+`-wal`/`-shm`) | `desk_store.py` | SQLite WAL human-desk queue (items, messages, attachments, events; `user_version=1`) |
+| `desk.db` (+`-wal`/`-shm`) | `desk_store.py` | SQLite WAL human-desk queue (items, messages, attachments, events, imported_keys; `user_version=2`, additive v1→v2 migration) |
 | `desk-files/` | `desk_store.py` | Sanitized attachment files, SHA-256 deduplicated, manually cleaned |
 | `desk-runtime.json` | `desk_server.py` | Ephemeral (0o600) runtime file: `{pid, port, control_token, started_at, code_mark}`; removed on clean shutdown; HMAC key never touches disk |
 | `purged_registers.jsonl` | `registry.py` | Append-only purged-register registry |
@@ -119,7 +121,8 @@ All workflow state is written under `state/` (configurable via `paths.state`).
 | `phase2.lock` | `phase2.py` | Lock guarding the phase-2 verify+apply section |
 | `phase2_backups/<timestamp>/` | `phase2.py` | Rollback backups for applied files |
 | `claims.jsonl` | `claims.py` | Append-only event-sourced claim log; appended under `locked_jsonl_transaction` |
-| `living_people.json` | `living.py` | Plaintext living-person registry (never committed; blocked by `audit-staged`) |
+| `living_people.json` | `living.py` | Plaintext living-person registry (never committed; blocked by `audit-staged`); manual entries (`"source": "manual"` / legacy no-`xref`) are preserved across `from_tree(write=True)` refreshes |
+| `living_people.meta.json` | `living.py` | Non-sensitive sidecar (GEDCOM `mtime_ns`/`size`/`sha256`, `updated_at`, `count`) so `living_status()` detects staleness without re-hashing an unchanged GEDCOM; zero names/initials |
 | `living_allowlist.json` | `living.py` | `(path, snippet_hash)` scan exemptions with masked matches only |
 | `reading_benchmark/` | `reading_qa.py` | Private blind-reader benchmark set (`set.json`) and `runs.jsonl` |
 
@@ -137,11 +140,17 @@ All workflow state is written under `state/` (configurable via `paths.state`).
    resolved by a human with a reference.
 5. **Plan.** `phase2 plan` builds a manifest of staged files with SHA-256 and
    destination preconditions; it writes no protected path.
-6. **Apply.** `phase2 apply` (non-dry-run) requires `STEMMA_PHASE=2`, runs under
+6. **Apply.** `phase2 apply` (non-dry-run) requires `STEMMA_PHASE=2` **or** an
+   explicit authorizer — interactive TTY confirmation (`_authorized_by="cli_tty"`),
+   the Human Desk (`"human_desk"`, CSRF + matching `plan_sha256`), or the MCP
+   `phase2_apply` tool (`"mcp_opt_in"`, requires `phase2.allow_mcp_apply: true`) —
+   the environment is never mutated to grant authorization. It runs under
    `state/phase2.lock`, re-verifies source hashes, destination preconditions
    (anti-TOCTOU), and tombstones, rejects `promotable: false` / `vision_screen`-sourced
    items and protected destinations, then applies atomically with rollback to
-   `phase2_backups/`. It returns explicit `git add -- <path>` commands.
+   `phase2_backups/`. After a committed GEDCOM write the living registry refreshes
+   (manual entries preserved; failure → warning, never a rollback). It returns
+   explicit `git add -- <path>` commands.
 
 **Invariants:** Phase 1 is literal transcription; nothing is promoted automatically;
 `unavailable` never becomes `verified_empty`; the first reading is never overwritten.
@@ -194,4 +203,4 @@ returned alongside the counts.
 
 CI (`.github/workflows/ci.yml`) runs Python 3.11–3.13 with `uv sync --extra dev` only —
 no `mcp`/`vision` extras — so the core is proven to import and test standalone
-(557 offline tests).
+(649 offline tests).
