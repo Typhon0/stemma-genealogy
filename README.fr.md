@@ -90,7 +90,9 @@ de façon idempotente via les mêmes validations que l'API live (schéma v3 de
   lectures concurrentes cliquables, une galerie d'exemples toujours visible
   (même en mode aveugle) et des demandes « plus d'exemples à l'agent »
   (`arb_followups`, acquittées via `desk_update(action="ack_followup")`)
-  badgées « En attente de l'agent » sur la carte de file.
+  badgées « En attente de l'agent » sur la carte de file ; le champ `Référence *`
+  est pré-rempli automatiquement depuis la source de la carte (ARK, `field` ou
+  `iiif_service_url`) tout en restant obligatoire et modifiable.
 
 La phase 1 est une transcription littérale. Avant de clore un acte, couvrez
 l’officier, les signatures et la continuation. Les lectures concurrentes sont

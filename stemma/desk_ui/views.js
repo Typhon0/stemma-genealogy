@@ -552,6 +552,24 @@ function followupBox(entryId, arbFollowups, onChanged, showToast) {
   return el("div", { class: "followup-box" }, toggle, body, pendingList);
 }
 
+function defaultArbReference(entry, entryId) {
+  if (typeof entry.reference === "string" && entry.reference.trim()) {
+    return entry.reference.trim();
+  }
+  const fieldText = String(entry.field || "").trim();
+  const paren = fieldText.match(/\(([^()]*\b(?:ARK|Mi|E\s+\d|canvas|acte|p\.)[^()]*)\)\s*$/i);
+  if (paren && paren[1].trim()) {
+    return paren[1].trim().slice(0, 140);
+  }
+  if (typeof entry.iiif_service_url === "string" && entry.iiif_service_url.trim()) {
+    return entry.iiif_service_url.trim();
+  }
+  if (fieldText) {
+    return fieldText.slice(0, 140);
+  }
+  return String(entryId || "");
+}
+
 function arbWorkbench(entry, onChanged, showToast, options) {
   const opts = options || {};
   const entryId = entry.id || entry.entry_id;
@@ -559,7 +577,11 @@ function arbWorkbench(entry, onChanged, showToast, options) {
   const readings = Array.isArray(entry.readings) ? entry.readings : [];
   const cropPaths = Array.isArray(entry.crop_paths) ? entry.crop_paths : [];
   const decisionInput = textInput("decision", { placeholder: t("decision_placeholder") });
-  const referenceInput = textInput("reference", { placeholder: t("reference_placeholder"), required: true });
+  const referenceInput = textInput("reference", {
+    placeholder: t("reference_placeholder"),
+    value: defaultArbReference(entry, entryId),
+    required: true,
+  });
   const noteInput = textInput("note", { placeholder: t("note_placeholder") });
   const imageChangedOk = el("input", { type: "checkbox", name: "image_changed_ok" });
 
