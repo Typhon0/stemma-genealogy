@@ -360,3 +360,208 @@ def test_confirm_modal_replaces_native_confirm(page, demo_server) -> None:
     attachments = store.list_attachments(target["id"], state_dir=state_dir)
     assert len(attachments) == 1
     assert console_errors == [], f"Console errors: {console_errors}"
+
+
+# ---------------------------------------------------------------------------
+# Human Review upgrades
+# ---------------------------------------------------------------------------
+
+
+def _open_arb_card(page_obj) -> None:
+    """Click the arbitration queue card and wait for the workbench + studio."""
+
+    arb_card = page_obj.query_selector(".queue-card:has(.badge-arb)")
+    assert arb_card is not None, "No arbitration card found"
+    arb_card.click()
+    page_obj.wait_for_selector(".card:has(.badge-arb)", timeout=5000)
+    page_obj.wait_for_selector('input[name="blind_mode"]', timeout=10000)
+
+
+def test_reading_chip_copies_into_decision_and_hides_in_blind_mode(page) -> None:
+    """Clickable competing readings set the decision input; blind mode hides them."""
+
+    page_obj, console_errors = page
+    _open_arb_card(page_obj)
+    page_obj.wait_for_selector(".reading-chip", timeout=5000)
+
+    chip = page_obj.query_selector(".reading-chip")
+    chip_text = (chip.text_content() or "").strip()
+    assert chip_text
+    chip.click()
+    decision = page_obj.query_selector('input[name="decision"]')
+    assert decision.input_value() == chip_text
+
+    # Blind mode ON: the whole readings list (chips included) is hidden.
+    page_obj.check('input[name="blind_mode"]')
+    page_obj.wait_for_selector(".arb-readings", state="hidden", timeout=5000)
+    assert not page_obj.query_selector(".reading-chip").is_visible()
+    assert console_errors == [], f"Console errors: {console_errors}"
+
+
+def test_examples_gallery_visible_in_blind_mode_and_loads_into_studio(page) -> None:
+    """The examples gallery stays visible in blind mode; clicking loads the studio."""
+
+    page_obj, console_errors = page
+    _open_arb_card(page_obj)
+    page_obj.wait_for_selector(".example-card", timeout=8000)
+    cards = page_obj.query_selector_all(".example-card")
+    assert len(cards) >= 1
+    label = page_obj.query_selector(".example-label")
+    assert label is not None and (label.text_content() or "").strip()
+
+    # Blind mode ON: readings hidden, gallery + labels ALWAYS visible.
+    page_obj.check('input[name="blind_mode"]')
+    page_obj.wait_for_selector(".arb-readings", state="hidden", timeout=5000)
+    assert page_obj.query_selector(".example-gallery").is_visible()
+    assert page_obj.query_selector(".example-card").is_visible()
+    assert page_obj.query_selector(".example-label").is_visible()
+
+    # Click the example -> loaded into the main studio, back button appears.
+    page_obj.click(".example-card")
+    back = page_obj.wait_for_selector(".canvas-source-bar .btn", state="visible", timeout=8000)
+    back.click()
+    page_obj.wait_for_selector(".canvas-source-bar .btn", state="hidden", timeout=8000)
+    assert console_errors == [], f"Console errors: {console_errors}"
+
+
+def test_global_pin_persists_across_reload_and_card_switch(page, demo_server) -> None:
+    """Épingler uploads a server-side pin that survives reload and card switches."""
+
+    page_obj, console_errors = page
+    _, _, state_dir = demo_server
+    _open_arb_card(page_obj)
+    # The Épingler button enables once the studio image has loaded.
+    page_obj.wait_for_selector(".canvas-pin-row .btn-row .btn:not([disabled])", timeout=15000)
+    page_obj.click(".canvas-pin-row .btn-row .btn >> nth=0")
+    page_obj.wait_for_selector(".pin-card", timeout=10000)
+
+    pins = desk_store.list_pins(state_dir=state_dir)
+    assert len(pins) == 1
+    pin_id = pins[0]["id"]
+    assert pins[0]["entry_id"] == "V01-C01"
+
+    # Card switch: HITL card, then back -> the pin is still rendered.
+    page_obj.click(".queue-card:has(.badge-hitl)")
+    page_obj.wait_for_selector(".card:has(.badge-hitl)", timeout=5000)
+    page_obj.click(".queue-card:has(.badge-arb)")
+    page_obj.wait_for_selector(".pin-card", timeout=10000)
+
+    # Reload: the server-synced pinboard survives.
+    page_obj.reload(wait_until="domcontentloaded")
+    page_obj.wait_for_selector(".queue-card", timeout=10000)
+    page_obj.click(".queue-card:has(.badge-arb)")
+    page_obj.wait_for_selector(".pin-card", timeout=10000)
+    img = page_obj.query_selector(f'.pin-card img[src="/arb-pin/{pin_id}"]')
+    assert img is not None, "Pin image not rendered after reload"
+    assert console_errors == [], f"Console errors: {console_errors}"
+
+
+def test_pin_label_edit_and_delete(page, demo_server) -> None:
+    """Pin labels save on blur; the × button deletes the pin server-side."""
+
+    page_obj, console_errors = page
+    _, _, state_dir = demo_server
+    _open_arb_card(page_obj)
+    page_obj.wait_for_selector(".canvas-pin-row .btn-row .btn:not([disabled])", timeout=15000)
+    page_obj.click(".canvas-pin-row .btn-row .btn >> nth=0")
+    page_obj.wait_for_selector(".pin-card", timeout=10000)
+
+    # Edit the label -> saves on blur (click elsewhere).
+    label_input = page_obj.query_selector(".pin-label-input")
+    label_input.fill("Graphie retenue")
+    page_obj.click(".card h2")  # blur the input
+    page_obj.wait_for_selector(".pin-card", timeout=10000)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        pins = desk_store.list_pins(state_dir=state_dir)
+        if pins and pins[0]["label"] == "Graphie retenue":
+            break
+        time.sleep(0.2)
+    assert desk_store.list_pins(state_dir=state_dir)[0]["label"] == "Graphie retenue"
+
+    # Delete via the × button.
+    page_obj.click(".pin-delete")
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if desk_store.list_pins(state_dir=state_dir) == []:
+            break
+        time.sleep(0.2)
+    assert desk_store.list_pins(state_dir=state_dir) == []
+    assert console_errors == [], f"Console errors: {console_errors}"
+
+
+def test_zoom_to_word_and_hide_bbox_toggle(page) -> None:
+    """Zoom sur le mot re-centers the bbox; the frame toggle hides/shows brackets."""
+
+    page_obj, console_errors = page
+    _open_arb_card(page_obj)
+    page_obj.wait_for_selector(".canvas-pin-row .btn-row .btn:not([disabled])", timeout=15000)
+
+    def canvas_snapshot() -> str:
+        return page_obj.evaluate("document.querySelector('.canvas-viewer').toDataURL()")
+
+    before = canvas_snapshot()
+    page_obj.click("button:has-text('Zoom sur le mot')")
+    page_obj.wait_for_timeout(300)
+    zoomed = canvas_snapshot()
+    assert zoomed != before, "Zoom sur le mot did not change the rendering"
+
+    toggle = page_obj.query_selector("button:has-text('Masquer le cadre')")
+    assert toggle is not None
+    toggle.click()
+    page_obj.wait_for_selector("button:has-text('Afficher le cadre')", timeout=5000)
+    assert canvas_snapshot() != zoomed, "Hiding the frame did not change the rendering"
+
+    page_obj.click("button:has-text('Afficher le cadre')")
+    page_obj.wait_for_selector("button:has-text('Masquer le cadre')", timeout=5000)
+    assert console_errors == [], f"Console errors: {console_errors}"
+
+
+def test_followup_multi_chip_and_waiting_badge(page, demo_server) -> None:
+    """Multi-chip followup request lands server-side; the queue card badged but
+    stays in the « Ouvertes » filter."""
+
+    page_obj, console_errors = page
+    _, _, state_dir = demo_server
+    _open_arb_card(page_obj)
+
+    page_obj.click(".followup-toggle")
+    page_obj.wait_for_selector(".followup-body:not([hidden])", timeout=5000)
+    chips = page_obj.query_selector_all(".followup-body .tag-chip")
+    assert len(chips) == 4
+    chips[0].click()  # same_officer
+    chips[3].click()  # sharper_scan
+    assert chips[0].get_attribute("aria-pressed") == "true"
+    assert chips[3].get_attribute("aria-pressed") == "true"
+    page_obj.fill('input[name="followup_note"]', "Page 43 plus nette (synthétique)")
+    page_obj.click(".followup-body .btn-row .btn")
+    page_obj.wait_for_selector(".toast", timeout=5000)
+
+    followups = desk_store.list_arb_followups(state_dir=state_dir)
+    assert len(followups) == 1
+    assert followups[0]["entry_id"] == "V01-C01"
+    assert followups[0]["tags"] == ["same_officer", "sharper_scan"]
+    assert "Page 43" in followups[0]["text"]
+
+    # Badge « En attente de l'agent » on the queue card, still in Open filter.
+    waiting_card = page_obj.wait_for_selector(".queue-card:has(.badge-waiting)", timeout=8000)
+    assert "V01-C01" in (waiting_card.text_content() or "")
+    # The pending request is listed in the re-mounted followup box.
+    page_obj.wait_for_selector(".followup-pending", timeout=8000)
+    assert console_errors == [], f"Console errors: {console_errors}"
+
+
+def test_hitl_queue_card_meta_is_distinguishable(page) -> None:
+    """HITL cards show target, local HH:MM, reason and a short #pause suffix."""
+
+    import re
+
+    page_obj, _ = page
+    card = page_obj.wait_for_selector(".queue-card:has(.badge-hitl)", timeout=8000)
+    meta = card.query_selector(".queue-card-meta")
+    assert meta is not None
+    text = meta.text_content() or ""
+    assert "record-search" in text  # short target
+    assert "viewer_login" in text  # reason
+    assert re.search(r"\b\d{2}:\d{2}\b", text), f"no local HH:MM in: {text}"
+    assert re.search(r"#[0-9a-f]{4}\b", text), f"no short pause_id suffix in: {text}"

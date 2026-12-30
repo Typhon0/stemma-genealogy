@@ -28,6 +28,10 @@ _ENTRY_ID = re.compile(r"^V\d{1,2}-C\d{1,2}$")
 _ARBITRATION_KINDS = ("reading", "word_crop")
 _NORMALIZED_EPSILON = 1e-6
 
+MAX_EXAMPLES = 12
+_MAX_EXAMPLE_LABEL = 80
+_MAX_EXAMPLE_NOTE = 500
+
 
 class ArbitrationError(ValueError):
     """Raised for invalid or conflicting arbitration records."""
@@ -112,6 +116,60 @@ def _normalize_bbox(bbox: Sequence[float] | Mapping[str, float]) -> dict[str, An
     if unit == "normalized" and (x + w > 1.0 + _NORMALIZED_EPSILON or y + h > 1.0 + _NORMALIZED_EPSILON):
         raise ArbitrationError(f"normalized bbox exceeds the image bounds: {(x, y, w, h)}")
     return {"x": x, "y": y, "w": w, "h": h, "unit": unit}
+
+
+def _normalize_example(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate one handwriting example: label + image (+ optional bbox/note).
+
+    The image path refuses every symlink component before resolution, must
+    be an existing file, and is persisted as the resolved path string plus
+    its SHA-256 — same contract as the entry-level ``image_path``.
+    """
+
+    if not isinstance(raw, Mapping):
+        raise ArbitrationError("each example must be a mapping")
+    label = raw.get("label")
+    if not isinstance(label, str) or not label.strip():
+        raise ArbitrationError("example label must be a non-empty string")
+    label_text = label.strip()
+    if len(label_text) > _MAX_EXAMPLE_LABEL:
+        raise ArbitrationError(f"example label must be at most {_MAX_EXAMPLE_LABEL} characters, got {len(label_text)}")
+    image_path = raw.get("image_path")
+    if image_path is None or not str(image_path).strip():
+        raise ArbitrationError("example image_path is required")
+    resolved = _assert_no_symlink(str(image_path))
+    if not resolved.is_file():
+        raise ArbitrationError(f"example image_path is not an existing file: {resolved}")
+    example: dict[str, Any] = {
+        "label": label_text,
+        "image_path": str(resolved),
+        "image_sha256": sha256_file(resolved),
+    }
+    bbox = raw.get("bbox")
+    if bbox is not None:
+        example["bbox"] = _normalize_bbox(bbox)
+    note = raw.get("note", "")
+    if note is None:
+        note = ""
+    if not isinstance(note, str):
+        raise ArbitrationError("example note must be a string")
+    note_text = note.strip()
+    if len(note_text) > _MAX_EXAMPLE_NOTE:
+        raise ArbitrationError(f"example note must be at most {_MAX_EXAMPLE_NOTE} characters, got {len(note_text)}")
+    example["note"] = note_text
+    return example
+
+
+def _normalize_examples(examples: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    """Validate an optional examples sequence (cap: ``MAX_EXAMPLES``)."""
+
+    if examples is None:
+        return []
+    if isinstance(examples, (str, bytes)) or not isinstance(examples, Sequence):
+        raise ArbitrationError("examples must be a sequence of mappings")
+    if len(examples) > MAX_EXAMPLES:
+        raise ArbitrationError(f"at most {MAX_EXAMPLES} examples are allowed, got {len(examples)}")
+    return [_normalize_example(raw) for raw in examples]
 
 
 def _reading_text(reading: Any) -> str:
@@ -245,6 +303,7 @@ def add_entry(
     iiif_service_url: str | None = None,
     line_text: str | None = None,
     generate_crops: bool = True,
+    examples: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Open one atomic field question; existing IDs are never overwritten.
 
@@ -259,7 +318,10 @@ def add_entry(
     available and ``generate_crops`` is true, word + line-strip crops are
     written under ``state/arbitration-crops/``; without Pillow the entry
     is queued with ``crop_status: "no_pillow"`` and the core operation
-    never fails.
+    never fails.  ``examples`` optionally attaches up to ``MAX_EXAMPLES``
+    handwriting examples (label + image + optional bbox/note); the key is
+    omitted from the record entirely when none are given, so existing
+    records keep their exact shape.
     """
 
     if isinstance(entry_id, Mapping):
@@ -279,6 +341,7 @@ def add_entry(
         iiif_service_url = data.get("iiif_service_url", iiif_service_url)
         line_text = data.get("line_text", line_text)
         generate_crops = data.get("generate_crops", generate_crops)
+        examples = data.get("examples", examples)
     identifier = str(entry_id)
     if not _ENTRY_ID.fullmatch(identifier):
         raise ArbitrationError("Arbitration ID must look like V01-C01")
@@ -314,6 +377,7 @@ def add_entry(
             raise ArbitrationError(
                 "word_crop line_text must carry explicit uncertainty markup: [?word], [a|b], or [illegible]"
             )
+    normalized_examples = _normalize_examples(examples)
     path = _log_path(config, state_dir)
     existing = read_jsonl(path)
     if any(record.get("event") == "open" and record.get("id") == identifier for record in existing):
@@ -347,6 +411,8 @@ def add_entry(
     if line_text is not None:
         record["line_text"] = line_text
         record["tokens"] = tokens
+    if normalized_examples:
+        record["examples"] = normalized_examples
     if kind_value == "word_crop":
         crop_status, crop_error = _apply_crops(
             record, identifier, resolved_image, normalized_bbox, generate_crops, config, state_dir
@@ -387,7 +453,20 @@ def _current_records(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
         if not identifier:
             continue
         if record.get("event") == "open" or record.get("status") == "open":
-            current[identifier] = dict(record)
+            entry = dict(record)
+            if isinstance(entry.get("examples"), list):
+                entry["examples"] = [dict(example) for example in entry["examples"]]
+            current[identifier] = entry
+        elif record.get("event") == "example_added":
+            entry = current.get(identifier)
+            example = record.get("example")
+            if entry is None or not isinstance(example, Mapping):
+                continue
+            examples = entry.get("examples")
+            if not isinstance(examples, list):
+                examples = []
+                entry["examples"] = examples
+            examples.append(dict(example))
         elif record.get("event") in {"resolve", "resolution"} or record.get("status") == "resolved":
             previous = current.get(identifier, {"id": identifier, "entry_id": identifier})
             previous.update(record)
@@ -507,6 +586,47 @@ def resolve_entry(
     return dict(record)
 
 
+def add_example(
+    entry_id: str,
+    label: str,
+    image_path: str | Path,
+    *,
+    bbox: Sequence[float] | Mapping[str, float] | None = None,
+    note: str = "",
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Append one handwriting example to an OPEN entry (append-only event).
+
+    Refuses unknown entries, already-resolved entries, and entries that
+    already hold ``MAX_EXAMPLES`` examples.  The projected entry exposes
+    the examples in append order under ``entry["examples"]`` (stable
+    indices ``0..N-1``).
+    """
+
+    identifier = str(entry_id)
+    path = _log_path(config, state_dir)
+    entry = _current_records(read_jsonl(path)).get(identifier)
+    if entry is None:
+        raise ArbitrationError(f"Unknown arbitration entry: {identifier}")
+    if entry.get("status") == "resolved":
+        raise ArbitrationError(f"Arbitration entry is already resolved: {identifier}")
+    existing = entry.get("examples")
+    count = len(existing) if isinstance(existing, list) else 0
+    if count >= MAX_EXAMPLES:
+        raise ArbitrationError(f"Entry {identifier} already has {count} examples (the maximum is {MAX_EXAMPLES})")
+    example = _normalize_example({"label": label, "image_path": image_path, "bbox": bbox, "note": note})
+    record = {
+        "event": "example_added",
+        "id": identifier,
+        "entry_id": identifier,
+        "example": example,
+        "created_at": now_iso(),
+    }
+    append_jsonl(path, record)
+    return dict(record)
+
+
 def export_word_annotation(
     entry_id: str,
     *,
@@ -571,10 +691,12 @@ add = add_entry
 resolve = resolve_entry
 
 __all__ = [
+    "MAX_EXAMPLES",
     "ArbitrationError",
     "add",
     "add_arbitration",
     "add_entry",
+    "add_example",
     "export_word_annotation",
     "image_changed",
     "list_arbitration",

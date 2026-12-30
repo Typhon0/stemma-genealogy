@@ -2,7 +2,7 @@
 
 import { el, clear, badge, field, textInput, textArea, button, safeHttpsUrl, safeRelativeUrl, copyText } from "./dom.js";
 import { t } from "./i18n.js";
-import { postJson, uploadFile, getHandoff, applyPhase2Plan } from "./api.js";
+import { postJson, uploadFile, getHandoff, applyPhase2Plan, requestMoreArbExamples } from "./api.js";
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -117,7 +117,42 @@ function dropZone(item, onChanged) {
 // Queue card (left pane)
 // ---------------------------------------------------------------------------
 
-export function queueCard(entry, selected, onSelect) {
+function localHourMinute(iso) {
+  if (typeof iso !== "string" || !iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+// Distinguishable HITL meta: short target or trimmed tab_url path, local
+// HH:MM from created_at, reason, and a short pause_id suffix (#fa3a).
+function hitlMeta(item) {
+  const parts = [];
+  const target = String(item.target || "").trim();
+  if (target) {
+    parts.push(target);
+  } else if (typeof item.tab_url === "string" && item.tab_url) {
+    try {
+      const parsed = new URL(item.tab_url);
+      const path = parsed.pathname.length > 24 ? `${parsed.pathname.slice(0, 24)}…` : parsed.pathname;
+      parts.push(`${parsed.hostname}${path}`);
+    } catch {
+      /* malformed URL — skip it */
+    }
+  }
+  const stamp = localHourMinute(item.created_at);
+  if (stamp) parts.push(stamp);
+  if (item.reason) parts.push(String(item.reason));
+  const pauseId = String(item.pause_id || "");
+  if (pauseId) parts.push(`#${pauseId.slice(0, 4)}`);
+  return parts.filter(Boolean).join(" · ");
+}
+
+export function queueCard(entry, selected, onSelect, options) {
+  const opts = options || {};
+  const arbFollowups = Array.isArray(opts.arbFollowups) ? opts.arbFollowups : [];
   const { item, kind } = entry;
   const rawId = item.id || item.pause_id || item.entry_id || "";
   const shortId = kind === "hitl" ? (item.portal || rawId.slice(0, 8)) : rawId;
@@ -129,10 +164,14 @@ export function queueCard(entry, selected, onSelect) {
     kind === "item"
       ? `${item.kind}${item.site ? ` · ${item.site}` : ""} · p${item.priority}`
       : kind === "hitl"
-        ? [item.reason, item.refusal_kind].filter(Boolean).join(" · ")
+        ? hitlMeta(item)
         : item.kind === "word_crop"
           ? `${t("word_crop")} · ${item.field || ""}`
           : item.field || "";
+  // « En attente de l'agent »: any arb entry with >=1 open followup.  The
+  // card STAYS in the « Ouvertes » filter — the badge is purely informational.
+  const waitingAgent =
+    kind === "arb" && arbFollowups.some((f) => f && f.entry_id === rawId && f.status === "open");
   const card = el(
     "div",
     {
@@ -154,6 +193,7 @@ export function queueCard(entry, selected, onSelect) {
       el("span", { class: "queue-card-id", text: shortId }),
       kind === "hitl" ? badge(t("hitl_pause"), "hitl") : null,
       kind === "arb" ? badge(`${t("arbitration")} ${rawId}`, "arb") : null,
+      waitingAgent ? el("span", { class: "badge badge-waiting", text: t("badge_waiting_agent") }) : null,
       kind === "item" ? statusBadge(item.status) : null,
     ),
     el("div", { class: "queue-card-title", text: title }),
@@ -258,15 +298,36 @@ function hitlWorkbench(pause, onChanged, showToast) {
     ),
   );
 
+  const primaryUrl = safeHttpsUrl(pause.tab_url) || safeHttpsUrl(pause.target);
+  const seenUrls = new Set(primaryUrl ? [primaryUrl] : []);
   const links = Array.isArray(pause.suggested_links) ? pause.suggested_links : [];
   const linkButtons = links
     .map((link) => {
       const url = safeHttpsUrl(typeof link === "string" ? link : link.url);
-      if (!url) return null;
+      if (!url || seenUrls.has(url)) return null;
+      seenUrls.add(url);
       const label = typeof link === "string" ? url : link.label || link.name || url;
       return el("a", { class: "link-button", href: url, target: "_blank", rel: "noopener noreferrer", text: label });
     })
     .filter(Boolean);
+
+  const primaryActions = primaryUrl
+    ? el(
+        "div",
+        { class: "btn-row" },
+        el("a", {
+          class: "link-button",
+          href: primaryUrl,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          text: t("hitl_open_page"),
+        }),
+        button(t("hitl_copy_url"), async () => {
+          await copyText(primaryUrl);
+          showToast(t("copied"));
+        }),
+      )
+    : null;
 
   return el(
     "div",
@@ -278,11 +339,13 @@ function hitlWorkbench(pause, onChanged, showToast) {
       { class: "kv-table" },
       el("tr", {}, el("th", { text: t("hitl_portal") }), el("td", { text: pause.portal || "" })),
       el("tr", {}, el("th", { text: t("hitl_target") }), el("td", { text: pause.target || "—" })),
+      primaryUrl ? el("tr", {}, el("th", { text: t("hitl_url") }), el("td", { text: primaryUrl })) : null,
       el("tr", {}, el("th", { text: t("hitl_reason") }), el("td", { text: pause.reason || "" })),
       pause.refusal_kind
         ? el("tr", {}, el("th", { text: t("hitl_refusal_kind") }), el("td", { text: pause.refusal_kind }))
         : null,
     ),
+    primaryActions,
     linkButtons.length > 0 ? el("h3", { text: t("hitl_suggested_links") }) : null,
     linkButtons.length > 0 ? el("div", {}, linkButtons) : null,
     el("h3", { text: t("resolve_pause") }),
@@ -313,6 +376,180 @@ function hitlWorkbench(pause, onChanged, showToast) {
       ),
     ),
   );
+}
+
+// ---------------------------------------------------------------------------
+// Arbitration extras: examples gallery + « ask the agent » followup box
+// ---------------------------------------------------------------------------
+
+const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+// Client-side cropped thumbnail: fetch the example image, draw its bbox
+// region (or the whole image) into a small canvas.  Falls back to a plain
+// <img> when the fetch/decode fails (same best-effort as crop thumbs).
+function exampleThumb(entryId, index, example) {
+  const url = safeRelativeUrl(`/arb-example/${encodeURIComponent(entryId)}/${index}`);
+  const canvas = document.createElement("canvas");
+  canvas.className = "example-thumb";
+  canvas.width = 320;
+  canvas.height = 240;
+  if (!url) return canvas;
+  fetch(url, { credentials: "same-origin" })
+    .then((response) => {
+      if (!response.ok) throw new Error("http");
+      const mime = (response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+      if (!RASTER_MIMES.has(mime)) throw new Error("mime");
+      return response.blob();
+    })
+    .then(
+      (blob) =>
+        new Promise((resolve, reject) => {
+          const objectUrl = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            URL.revokeObjectURL(objectUrl);
+            resolve(img);
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            reject(new Error("decode"));
+          };
+          img.src = objectUrl;
+        }),
+    )
+    .then((img) => {
+      const g = canvas.getContext("2d");
+      const nw = img.naturalWidth || 1;
+      const nh = img.naturalHeight || 1;
+      let sx = 0;
+      let sy = 0;
+      let sw = nw;
+      let sh = nh;
+      const bbox = example.bbox;
+      if (bbox && typeof bbox === "object") {
+        let x = Number(bbox.x);
+        let y = Number(bbox.y);
+        let w = Number(bbox.w);
+        let h = Number(bbox.h);
+        if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) {
+          if (bbox.unit === "normalized") {
+            x *= nw;
+            y *= nh;
+            w *= nw;
+            h *= nh;
+          }
+          sx = Math.max(0, x);
+          sy = Math.max(0, y);
+          sw = Math.min(nw - sx, w);
+          sh = Math.min(nh - sy, h);
+        }
+      }
+      if (sw <= 0 || sh <= 0) {
+        sx = 0;
+        sy = 0;
+        sw = nw;
+        sh = nh;
+      }
+      const scale = Math.min(canvas.width / sw, canvas.height / sh);
+      const dw = sw * scale;
+      const dh = sh * scale;
+      g.drawImage(img, sx, sy, sw, sh, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
+    })
+    .catch(() => {
+      const fallback = el("img", { src: url, alt: String(example.label || ""), loading: "lazy" });
+      canvas.replaceWith(fallback);
+    });
+  return canvas;
+}
+
+const FOLLOWUP_TAG_KEYS = ["same_officer", "same_witness", "more_tc", "sharper_scan"];
+
+// Collapsible « Demander plus d'exemples à l'agent » box: 4 multi-select tag
+// chips + free note + Envoyer, plus the pending followups for this entry.
+function followupBox(entryId, arbFollowups, onChanged, showToast) {
+  const pending = (Array.isArray(arbFollowups) ? arbFollowups : []).filter(
+    (f) => f && f.entry_id === entryId && f.status === "open",
+  );
+  const selected = new Set();
+  const body = el("div", { class: "followup-body", hidden: true });
+  const toggle = el("button", {
+    class: "followup-toggle",
+    type: "button",
+    "aria-expanded": "false",
+    text: t("followup_title"),
+    onclick: () => {
+      const willOpen = body.hidden;
+      body.hidden = !willOpen;
+      toggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    },
+  });
+  const chips = FOLLOWUP_TAG_KEYS.map((tag) =>
+    el("button", {
+      class: "tag-chip",
+      type: "button",
+      "aria-pressed": "false",
+      text: t(`tag_${tag}`),
+      onclick: (event) => {
+        const chip = event.currentTarget;
+        if (selected.has(tag)) {
+          selected.delete(tag);
+          chip.setAttribute("aria-pressed", "false");
+        } else {
+          selected.add(tag);
+          chip.setAttribute("aria-pressed", "true");
+        }
+      },
+    }),
+  );
+  const noteInput = textInput("followup_note", { placeholder: t("followup_note_placeholder") });
+  const sendBtn = button(
+    t("followup_send"),
+    async () => {
+      const tags = [...selected];
+      const text = noteInput.value.trim();
+      if (tags.length === 0 && !text) {
+        noteInput.focus();
+        return;
+      }
+      try {
+        await requestMoreArbExamples(entryId, tags, text);
+        showToast(t("done"));
+        onChanged();
+      } catch (error) {
+        showToast(`${t("error")}: ${error.message}`, { kind: "error" });
+      }
+    },
+    { small: true },
+  );
+  body.append(
+    el("div", { class: "tag-chips" }, chips),
+    field(t("followup_note_label"), noteInput),
+    el("div", { class: "btn-row" }, sendBtn),
+  );
+  const pendingList =
+    pending.length > 0
+      ? el(
+          "div",
+          { class: "followup-pending" },
+          el("h4", { class: "canvas-pinned-title", text: t("followup_pending") }),
+          el(
+            "ul",
+            {},
+            pending.map((f) =>
+              el(
+                "li",
+                {},
+                el("span", {
+                  class: "tag-chip-static",
+                  text: (Array.isArray(f.tags) ? f.tags : []).map((tag) => t(`tag_${tag}`)).join(", "),
+                }),
+                f.text ? el("span", { text: String(f.text) }) : null,
+              ),
+            ),
+          ),
+        )
+      : null;
+  return el("div", { class: "followup-box" }, toggle, body, pendingList);
 }
 
 function arbWorkbench(entry, onChanged, showToast, options) {
@@ -350,15 +587,71 @@ function arbWorkbench(entry, onChanged, showToast, options) {
   // Element refs handed to the lazy-loaded canvas studio (blind reading mode
   // hides/masks these; the studio never re-renders them itself).
   const readingsHeading = el("h3", { text: t("competing_readings") });
+  // Clickable competing readings: a chip click copies the reading into the
+  // decision input and focuses it.  The whole list stays hidden while blind
+  // reading mode is active (applyBlindMode toggles readingsList.hidden).
   const readingsList = el(
     "ul",
     { class: "reading-list arb-readings" },
-    readings.map((reading) =>
-      el("li", { text: typeof reading === "string" ? reading : reading.text || JSON.stringify(reading) }),
-    ),
+    readings.map((reading) => {
+      const text = typeof reading === "string" ? reading : reading.text || JSON.stringify(reading);
+      return el(
+        "li",
+        {},
+        el("button", {
+          class: "reading-chip",
+          type: "button",
+          text,
+          onclick: () => {
+            decisionInput.value = text;
+            decisionInput.focus();
+          },
+        }),
+      );
+    }),
   );
   const lineTextSpan = el("span", { class: "arb-line-text", text: entry.line_text || "" });
   const studioHost = el("div", { class: "canvas-studio-host" });
+  let studioHandle = null;
+
+  // Galerie « Exemples de graphie » — ALWAYS visible, even in blind mode
+  // (it lives outside readingsList, which blind mode hides).  Clicking an
+  // example loads it into the main studio, zoomed on its bbox.
+  const examples = Array.isArray(entry.examples) ? entry.examples : [];
+  const gallerySection =
+    examples.length > 0
+      ? el(
+          "section",
+          { class: "example-gallery" },
+          el("h3", { text: t("examples_title") }),
+          el(
+            "div",
+            { class: "example-grid" },
+            examples.map((example, index) =>
+              el(
+                "button",
+                {
+                  class: "example-card",
+                  type: "button",
+                  onclick: () => {
+                    if (studioHandle && typeof studioHandle.loadSource === "function") {
+                      studioHandle.loadSource({
+                        url: `/arb-example/${encodeURIComponent(entryId)}/${index}`,
+                        bbox: example.bbox || null,
+                        label: String(example.label || ""),
+                        example: true,
+                      });
+                    }
+                  },
+                },
+                exampleThumb(entryId, index, example),
+                el("span", { class: "example-label", text: String(example.label || `#${index + 1}`) }),
+                example.note ? el("span", { class: "example-note", text: String(example.note) }) : null,
+              ),
+            ),
+          ),
+        )
+      : null;
 
   const children = [
     el(
@@ -384,6 +677,7 @@ function arbWorkbench(entry, onChanged, showToast, options) {
       : null,
     thumbs.length > 0 ? el("div", { class: "crop-thumbs" }, thumbs) : null,
     scanLink,
+    gallerySection,
     studioHost,
     el("h3", { text: t("resolve_arb") }),
     field(t("decision_label"), decisionInput, { required: true }),
@@ -432,19 +726,25 @@ function arbWorkbench(entry, onChanged, showToast, options) {
     ),
   );
 
+  // « Demander plus d'exemples à l'agent » — placed AFTER the resolve row so
+  // the resolve button stays the card's first .btn-primary.
+  children.push(followupBox(entryId, opts.arbFollowups, onChanged, showToast));
+
   const card = el("div", { class: "card" }, children);
 
   // Lazy-load the paleography studio only for arbitration cards; a failure
   // (offline, older browser) degrades to a plain note, never a broken card.
   import("./canvas.js")
     .then((mod) => {
-      mod.mountCanvasStudio(studioHost, entry, {
+      studioHandle = mod.mountCanvasStudio(studioHost, entry, {
         allArbs: Array.isArray(opts.allArbs) ? opts.allArbs : [],
         onSelectArb: typeof opts.onSelectArb === "function" ? opts.onSelectArb : null,
         readingsEl: readingsList,
         readingsHeading,
         lineTextEl: entry.line_text ? lineTextSpan : null,
         decisionInput,
+        pins: Array.isArray(opts.pins) ? opts.pins : [],
+        onPinsChanged: typeof opts.onPinsChanged === "function" ? opts.onPinsChanged : null,
       });
     })
     .catch(() => {

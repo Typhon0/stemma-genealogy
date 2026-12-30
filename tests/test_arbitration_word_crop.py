@@ -6,8 +6,10 @@ from pathlib import Path
 import pytest
 
 from stemma.arbitration import (
+    MAX_EXAMPLES,
     ArbitrationError,
     add_entry,
+    add_example,
     export_word_annotation,
     image_changed,
     list_entries,
@@ -318,3 +320,126 @@ def test_word_crop_append_only_history(config, tmp_path: Path) -> None:
     assert history[1]["resolved_image_sha256"] == history[0]["image_sha256"]
     with pytest.raises(ArbitrationError):
         add_entry("V01-C01", "f", "q?", ["x"], kind="word_crop", config=config)  # never overwritten
+
+
+# ---------------------------------------------------------------------------
+# Handwriting examples (Human Review upgrades)
+# ---------------------------------------------------------------------------
+
+
+def test_examples_validation(config, tmp_path: Path) -> None:
+    scan = _scan(tmp_path)
+    # Valid examples: label stripped, bbox normalized, note stripped, sha pinned.
+    entry = add_entry(
+        "V01-C01",
+        "f",
+        "q?",
+        ["x"],
+        kind="word_crop",
+        config=config,
+        examples=[
+            {"label": "  Graphie A  ", "image_path": str(scan), "bbox": (0.1, 0.2, 0.3, 0.1), "note": " net "},
+            {"label": "Graphie B", "image_path": str(scan)},
+        ],
+    )
+    examples = entry["examples"]
+    assert [e["label"] for e in examples] == ["Graphie A", "Graphie B"]
+    assert examples[0]["note"] == "net" and examples[1]["note"] == ""
+    assert examples[0]["bbox"] == {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.1, "unit": "normalized"}
+    assert "bbox" not in examples[1]
+    assert examples[0]["image_path"] == str(scan.resolve())
+    assert len(examples[0]["image_sha256"]) == 64
+    # No examples given -> the key is OMITTED (100% backwards compatible).
+    plain = add_entry("V01-C02", "f", "q?", ["x"], config=config)
+    assert "examples" not in plain
+    assert "examples" not in list_entries(config)[1]
+    # Mapping form also parses examples.
+    mapped = add_entry(
+        {"entry_id": "V01-C03", "field": "f", "question": "q?", "readings": ["x"],
+         "examples": [{"label": "L", "image_path": str(scan)}]},
+        config=config,
+    )
+    assert mapped["examples"][0]["label"] == "L"
+    # Invalid examples are refused.
+    with pytest.raises(ArbitrationError):
+        add_entry("V01-C04", "f", "q?", ["x"], config=config, examples=[{"image_path": str(scan)}])  # no label
+    with pytest.raises(ArbitrationError):
+        add_entry("V01-C04", "f", "q?", ["x"], config=config, examples=[{"label": "  ", "image_path": str(scan)}])
+    with pytest.raises(ArbitrationError):
+        add_entry("V01-C04", "f", "q?", ["x"], config=config, examples=[{"label": "x" * 81, "image_path": str(scan)}])
+    with pytest.raises(ArbitrationError):
+        add_entry("V01-C04", "f", "q?", ["x"], config=config, examples=[{"label": "L"}])  # no image_path
+    with pytest.raises(ArbitrationError):
+        add_entry(
+            "V01-C04", "f", "q?", ["x"], config=config,
+            examples=[{"label": "L", "image_path": str(tmp_path / "missing.png")}],
+        )
+    with pytest.raises(ArbitrationError):
+        add_entry(
+            "V01-C04", "f", "q?", ["x"], config=config,
+            examples=[{"label": "L", "image_path": str(scan), "note": "x" * 501}],
+        )
+    with pytest.raises(ArbitrationError):
+        add_entry(
+            "V01-C04", "f", "q?", ["x"], config=config,
+            examples=[{"label": "L", "image_path": str(scan), "bbox": (0.5, 0.5, 0.6, 0.6)}],
+        )
+    with pytest.raises(ArbitrationError):
+        add_entry("V01-C04", "f", "q?", ["x"], config=config, examples="not-a-sequence")
+    # Cap: MAX_EXAMPLES.
+    too_many = [{"label": f"L{i}", "image_path": str(scan)} for i in range(MAX_EXAMPLES + 1)]
+    with pytest.raises(ArbitrationError):
+        add_entry("V01-C04", "f", "q?", ["x"], config=config, examples=too_many)
+    ok_cap = add_entry("V01-C05", "f", "q?", ["x"], config=config, examples=too_many[:MAX_EXAMPLES])
+    assert len(ok_cap["examples"]) == MAX_EXAMPLES
+
+
+def test_examples_symlink_refused(config, tmp_path: Path) -> None:
+    scan = _scan(tmp_path)
+    link = tmp_path / "link.png"
+    link.symlink_to(scan)
+    with pytest.raises(ArbitrationError):
+        add_entry(
+            "V01-C01", "f", "q?", ["x"], config=config,
+            examples=[{"label": "L", "image_path": str(link)}],
+        )
+    add_entry("V01-C01", "f", "q?", ["x"], config=config)
+    with pytest.raises(ArbitrationError):
+        add_example("V01-C01", "L", link, config=config)
+
+
+def test_add_example_append_only_and_projection(config, tmp_path: Path) -> None:
+    scan = _scan(tmp_path)
+    add_entry("V01-C01", "f", "q?", ["x"], kind="word_crop", config=config)
+    first = add_example("V01-C01", "Graphie A", scan, bbox=(0.1, 0.1, 0.2, 0.2), note="n1", config=config)
+    assert first["event"] == "example_added"
+    assert first["id"] == "V01-C01" and first["entry_id"] == "V01-C01"
+    assert first["example"]["label"] == "Graphie A"
+    assert first["created_at"]
+    second = add_example("V01-C01", "Graphie B", scan, config=config)
+    assert second["example"]["note"] == ""
+    # Projection: examples appended in order with stable indices 0..N-1.
+    entry = list_entries(config)[0]
+    assert [e["label"] for e in entry["examples"]] == ["Graphie A", "Graphie B"]
+    # The JSONL history is append-only: open + 2 example_added events.
+    history = read_jsonl(config.state_path / "arbitration.jsonl")
+    assert [record["event"] for record in history] == ["open", "example_added", "example_added"]
+    # Unknown entry and resolved entry are refused.
+    with pytest.raises(ArbitrationError):
+        add_example("V99-C99", "L", scan, config=config)
+    resolve_entry("V01-C01", "x", "ref", config=config)
+    with pytest.raises(ArbitrationError):
+        add_example("V01-C01", "L", scan, config=config)
+    # Examples survive resolution in the projection.
+    resolved = list_entries(config, status="resolved")[0]
+    assert [e["label"] for e in resolved["examples"]] == ["Graphie A", "Graphie B"]
+
+
+def test_add_example_cap(config, tmp_path: Path) -> None:
+    scan = _scan(tmp_path)
+    add_entry("V01-C01", "f", "q?", ["x"], config=config)
+    for index in range(MAX_EXAMPLES):
+        add_example("V01-C01", f"L{index}", scan, config=config)
+    with pytest.raises(ArbitrationError):
+        add_example("V01-C01", "overflow", scan, config=config)
+    assert len(list_entries(config)[0]["examples"]) == MAX_EXAMPLES

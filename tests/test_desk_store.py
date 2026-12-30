@@ -18,7 +18,7 @@ def test_user_version_and_wal_mode(config) -> None:
     desk_store.enqueue_search(site="geneanet", surname="Dupont", config=config)
     conn = sqlite3.connect(str(config.state_path / "desk.db"))
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     finally:
         conn.close()
@@ -510,3 +510,169 @@ def test_desk_section_loaded_from_yaml(tmp_path: Path) -> None:
     # from_file keeps desk optional too.
     cfg2 = StemmaConfig.from_file(root / "stemma.yaml")
     assert cfg2.desk["port"] == 9999
+
+
+# ---------------------------------------------------------------------------
+# Schema v3: arb_followups & arb_pins
+# ---------------------------------------------------------------------------
+
+
+def test_v2_to_v3_migration_is_additive(tmp_path: Path) -> None:
+    """A genuine v2 database migrates to v3 with zero data loss."""
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "desk.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        # _SCHEMA_STATEMENTS is exactly the v2 schema (v3 tables are separate).
+        for statement in desk_store._SCHEMA_STATEMENTS:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute(
+            "INSERT INTO items (id, kind, status, title, created_at, updated_at)"
+            " VALUES ('S001', 'search', 'open', 'Legacy item', '2024-01-01', '2024-01-01')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    # Reads on the unmigrated v2 DB must not crash on the missing v3 tables.
+    assert desk_store.list_pins(state_dir=state_dir) == []
+    assert desk_store.list_arb_followups(state_dir=state_dir) == []
+    desk_store.enqueue_search(site="geneanet", surname="Martin", state_dir=state_dir)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"arb_followups", "arb_pins"} <= tables
+        assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+
+def test_arb_followup_add_list_ack(config) -> None:
+    followup = desk_store.add_arb_followup(
+        "V01-C01", tags=["same_officer", "same_officer", "more_tc"], text="  plus net  ", config=config
+    )
+    assert followup["entry_id"] == "V01-C01"
+    assert followup["tags"] == ["same_officer", "more_tc"]  # deduped, order preserved
+    assert followup["text"] == "plus net"
+    assert followup["status"] == "open" and followup["who"] == "human"
+    assert followup["acked_at"] is None
+    # Unknown tags are refused; empty entry_id and empty request are refused.
+    with pytest.raises(DeskError):
+        desk_store.add_arb_followup("V01-C01", tags=["bogus"], config=config)
+    with pytest.raises(DeskError):
+        desk_store.add_arb_followup("", tags=["more_tc"], config=config)
+    with pytest.raises(DeskError):
+        desk_store.add_arb_followup("V01-C01", config=config)  # no tag, no text
+    # Text alone is enough; inspect_text flags are stored, never blocking.
+    text_only = desk_store.add_arb_followup("V01-C01", text="note\u202Ecache", config=config)
+    assert text_only["tags"] == [] and "bidi_override" in text_only["flags"]
+    # List filters: status + entry_id.
+    assert len(desk_store.list_arb_followups(config=config)) == 2
+    assert desk_store.list_arb_followups(entry_id="V99-C99", config=config) == []
+    assert len(desk_store.list_arb_followups(status=None, config=config)) == 2
+    # Ack marks the followup and records an event (SSE wakeup).
+    seq_before = desk_store.latest_event_seq(config=config)
+    acked = desk_store.ack_arb_followup(followup["id"], config=config)
+    assert acked["status"] == "acked" and acked["acked_at"]
+    assert desk_store.latest_event_seq(config=config) > seq_before
+    assert len(desk_store.list_arb_followups(config=config)) == 1  # only text_only stays open
+    with pytest.raises(DeskError):
+        desk_store.ack_arb_followup(999, config=config)
+
+
+def test_arb_followups_surfaced_in_views(config) -> None:
+    add_arbitration("V01-C01", "f", "q?", ["x"], config=config)
+    desk_store.add_arb_followup("V01-C01", tags=["sharper_scan"], text="encore", config=config)
+    snapshot = desk_store.get_board_snapshot(config=config)
+    assert [f["entry_id"] for f in snapshot["arb_followups"]] == ["V01-C01"]
+    assert snapshot["pins"] == []
+    summary = desk_store.get_inbox_view("summary", config=config)
+    assert summary["open_arb_followups"] == 1
+    inbox = desk_store.get_inbox_view("inbox", config=config)
+    assert [f["entry_id"] for f in inbox["arb_followups"]] == ["V01-C01"]
+    handoff = desk_store.get_inbox_view("handoff", config=config)
+    assert "Open arb followups" in handoff["text"]
+    assert "V01-C01" in handoff["text"] and "sharper_scan" in handoff["text"]
+    # Once acked, the followup leaves every open surface.
+    followup = desk_store.list_arb_followups(config=config)[0]
+    desk_store.ack_arb_followup(followup["id"], config=config)
+    assert desk_store.get_inbox_view("summary", config=config)["open_arb_followups"] == 0
+    assert desk_store.get_board_snapshot(config=config)["arb_followups"] == []
+
+
+_PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 64
+
+
+def test_pins_add_list_get_update_delete(config) -> None:
+    pin = desk_store.add_pin_bytes(_PNG, entry_id="V01-C01", label="  Mon épingle  ", config=config)
+    assert pin["entry_id"] == "V01-C01" and pin["label"] == "Mon épingle"
+    assert len(pin["sha256"]) == 64 and pin["size_bytes"] == len(_PNG) and pin["created_at"]
+    # Metadata never leaks host paths or the stored filename.
+    assert "filename" not in pin and str(config.state_path) not in str(pin)
+    pins = desk_store.list_pins(config=config)
+    assert [p["id"] for p in pins] == [pin["id"]]
+    found = desk_store.get_pin(pin["id"], config=config)
+    assert found is not None
+    meta, path = found
+    assert meta["id"] == pin["id"]
+    assert path.is_file() and path.read_bytes() == _PNG
+    assert path.parent == config.state_path / "desk-files" / "pins"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert (config.state_path / "desk-files" / "pins").stat().st_mode & 0o777 == 0o700
+    assert desk_store.get_pin(999, config=config) is None
+    # Board snapshot surfaces pins (metadata only).
+    snapshot = desk_store.get_board_snapshot(config=config)
+    assert [p["id"] for p in snapshot["pins"]] == [pin["id"]]
+    assert str(config.state_path) not in str(snapshot["pins"])
+    # Label update: stripped, capped at 60 chars, event emitted.
+    seq_before = desk_store.latest_event_seq(config=config)
+    updated = desk_store.update_pin_label(pin["id"], "  Nouveau  ", config=config)
+    assert updated["label"] == "Nouveau"
+    assert desk_store.latest_event_seq(config=config) > seq_before
+    with pytest.raises(DeskError):
+        desk_store.update_pin_label(pin["id"], "x" * 61, config=config)
+    with pytest.raises(DeskError):
+        desk_store.update_pin_label(999, "nope", config=config)
+    # Delete removes row + file.
+    deleted = desk_store.delete_pin(pin["id"], config=config)
+    assert deleted["deleted"] is True and deleted["file_deleted"] is True
+    assert not path.exists()
+    assert desk_store.list_pins(config=config) == []
+    assert desk_store.get_pin(pin["id"], config=config) is None
+    with pytest.raises(DeskError):
+        desk_store.delete_pin(pin["id"], config=config)
+
+
+def test_pins_validation_and_caps(config) -> None:
+    with pytest.raises(DeskError):
+        desk_store.add_pin_bytes(b"", config=config)  # empty
+    with pytest.raises(DeskError):
+        desk_store.add_pin_bytes(b"definitely not a png", config=config)  # magic bytes
+    with pytest.raises(DeskError):
+        desk_store.add_pin_bytes(_PNG * 9000, config=config)  # > 512 KB
+    assert desk_store.list_pins(config=config) == []  # nothing persisted
+    # Cap: 12 pins max, checked inside BEGIN IMMEDIATE.
+    for index in range(desk_store.MAX_PINS):
+        desk_store.add_pin_bytes(_PNG + bytes([index]), config=config)
+    assert len(desk_store.list_pins(config=config)) == desk_store.MAX_PINS == 12
+    with pytest.raises(DeskError) as excinfo:
+        desk_store.add_pin_bytes(_PNG + b"overflow", config=config)
+    assert str(excinfo.value) == "Pin limit reached (12)"
+
+
+def test_pin_file_cleaned_when_db_insert_fails(config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failure after the file write never leaves an orphan PNG behind."""
+
+    def boom(conn, event_type, item_id):
+        raise sqlite3.OperationalError("simulated post-insert failure")
+
+    monkeypatch.setattr(desk_store, "_log_event", boom)
+    with pytest.raises(sqlite3.OperationalError):
+        desk_store.add_pin_bytes(_PNG, config=config)
+    monkeypatch.undo()
+    pins_dir = config.state_path / "desk-files" / "pins"
+    assert list(pins_dir.iterdir()) == []  # no orphan file
+    assert desk_store.list_pins(config=config) == []  # transaction rolled back

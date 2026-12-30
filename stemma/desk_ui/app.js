@@ -151,16 +151,20 @@ function renderQueue() {
         state.selected = selected;
         renderQueue();
         renderSelected();
-      }),
+      }, { arbFollowups: (state.board && state.board.arb_followups) || [] }),
     );
   }
 }
 
-// Workbench render with the arbitration context (sibling jumps + lazy studio).
+// Workbench render with the arbitration context (sibling jumps + lazy studio)
+// plus the global pinboard and open arb followups from the board snapshot.
 function renderSelected() {
   renderWorkbench(state.selected, refresh, showToast, {
     allArbs: (state.board && state.board.arbitrations) || [],
     onSelectArb: selectArbEntry,
+    pins: (state.board && state.board.pins) || [],
+    arbFollowups: (state.board && state.board.arb_followups) || [],
+    onPinsChanged: refresh,
   });
 }
 

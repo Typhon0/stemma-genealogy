@@ -2040,3 +2040,236 @@ def test_lockfree_stop_request_stops_server_with_open_sse_stream(config) -> None
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Human Review upgrades: /arb-example/, pins, arb-request-more
+# ---------------------------------------------------------------------------
+
+
+def _seed_arb_with_example(state_dir: Path, tmp_path: Path) -> Path:
+    """Create a word_crop entry with one example image under arbitration-crops."""
+
+    from stemma import arbitration
+
+    pytest.importorskip("PIL.Image")
+    from PIL import Image
+
+    scans = state_dir / "arbitration-crops"
+    scans.mkdir(parents=True, exist_ok=True)
+    scan = scans / "scan.png"
+    Image.new("RGB", (60, 40), "white").save(scan)
+    arbitration.add_entry(
+        "V01-C01",
+        "f",
+        "q?",
+        ["x"],
+        kind="word_crop",
+        image_path=str(scan),
+        bbox=(0.1, 0.1, 0.2, 0.2),
+        state_dir=state_dir,
+        generate_crops=False,
+    )
+    arbitration.add_example("V01-C01", "Graphie A", str(scan), bbox=(0.1, 0.1, 0.2, 0.2), state_dir=state_dir)
+    return scan
+
+
+def test_arb_example_served_with_sandbox_csp(auth, tmp_path: Path) -> None:
+    _, port, state_dir, cookie = auth
+    scan = _seed_arb_with_example(state_dir, tmp_path)
+    status, headers, body = _request(port, "GET", "/arb-example/V01-C01/0", headers={"Cookie": cookie})
+    assert status == 200
+    assert headers.get("content-type") == "image/png"
+    assert "sandbox" in headers.get("content-security-policy", "")
+    assert body == scan.read_bytes()
+    # Unknown entry / bad index / bad id shape -> 404.
+    for path in (
+        "/arb-example/V99-C99/0",
+        "/arb-example/V01-C01/9",
+        "/arb-example/V01-C01/abc",
+        "/arb-example/V01-C01",
+    ):
+        status, _, _ = _request(port, "GET", path, headers={"Cookie": cookie})
+        assert status == 404, path
+    # Session required.
+    status, _, _ = _request(port, "GET", "/arb-example/V01-C01/0")
+    assert status == 401
+
+
+def test_arb_example_symlink_refused(auth, tmp_path: Path) -> None:
+    _, port, state_dir, cookie = auth
+    scan = _seed_arb_with_example(state_dir, tmp_path)
+    # Replace the example image with a symlink: the confined read refuses it.
+    scan.unlink()
+    target = tmp_path / "evil-target.png"
+    target.write_bytes(_PNG_BYTES)
+    scan.symlink_to(target)
+    status, _, _ = _request(port, "GET", "/arb-example/V01-C01/0", headers={"Cookie": cookie})
+    assert status in (403, 404)
+
+
+def test_arb_example_outside_roots_refused(auth, tmp_path: Path) -> None:
+    _, port, state_dir, cookie = auth
+    from stemma import arbitration
+
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(_PNG_BYTES)
+    arbitration.add_entry("V01-C02", "f", "q?", ["x"], state_dir=state_dir)
+    arbitration.add_example("V01-C02", "L", str(outside), state_dir=state_dir)
+    # The example image lives outside every allowed root -> confined read refuses.
+    status, _, _ = _request(port, "GET", "/arb-example/V01-C02/0", headers={"Cookie": cookie})
+    assert status in (403, 404)
+
+
+def test_api_pins_empty_and_session_gated(auth) -> None:
+    _, port, _, cookie = auth
+    status, _, body = _request(port, "GET", "/api/pins", headers={"Cookie": cookie})
+    assert status == 200 and json.loads(body) == {"pins": []}
+    status, _, _ = _request(port, "GET", "/api/pins")
+    assert status == 401
+
+
+def test_pin_upload_csrf_and_length_guards(auth) -> None:
+    _, port, _, cookie = auth
+    # CSRF: no Origin / no X-Desk -> 403.
+    status, _, _ = _request(port, "POST", "/api/pin", headers={"Cookie": cookie}, body=_PNG_BYTES)
+    assert status == 403
+    headers = _auth_headers(port, cookie)
+    headers["Content-Type"] = "image/png"
+    # 411 without Content-Length (raw socket: http.client always sends one).
+    import socket as socket_module
+
+    sock = socket_module.socket()
+    sock.settimeout(5)
+    sock.connect(("127.0.0.1", port))
+    try:
+        sock.sendall(
+            f"POST /api/pin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n"
+            f"Origin: http://127.0.0.1:{port}\r\nX-Desk: 1\r\n\r\n".encode()
+        )
+        response = sock.recv(4096).decode()
+    finally:
+        sock.close()
+    assert " 411 " in response.split("\r\n", 1)[0]
+    assert "connection: close" in response.lower()
+    # 413 above MAX_PIN_BYTES, rejected BEFORE reading the body + Connection: close.
+    # (Claim the large Content-Length without sending the body: the server
+    # closes the connection before reading, which would race a real send.)
+    from stemma.desk_store import MAX_PIN_BYTES
+
+    oversized = dict(headers)
+    oversized["Content-Length"] = str(MAX_PIN_BYTES + 1)
+    status, resp_headers, _ = _request(port, "POST", "/api/pin", headers=oversized, body=b"")
+    assert status == 413
+    assert resp_headers.get("connection") == "close"
+    # Non-PNG -> 400; empty -> 400.
+    status, _, _ = _request(port, "POST", "/api/pin", headers=headers, body=b"not a png at all")
+    assert status == 400
+
+
+def test_pin_upload_list_get_update_delete(auth) -> None:
+    _, port, state_dir, cookie = auth
+    headers = _auth_headers(port, cookie)
+    headers["Content-Type"] = "image/png"
+    headers["X-Desk-Entry-Id"] = "V31-C01"
+    headers["X-Desk-Pin-Label"] = quote("Mon épingle")
+    status, _, body = _request(port, "POST", "/api/pin", headers=headers, body=_PNG_BYTES)
+    assert status == 201
+    pin = json.loads(body)
+    assert pin["entry_id"] == "V31-C01" and pin["label"] == "Mon épingle"
+    assert "filename" not in pin and str(state_dir) not in body.decode()
+    pin_id = pin["id"]
+    # Listed via /api/pins and the board snapshot (metadata only).
+    status, _, body = _request(port, "GET", "/api/pins", headers={"Cookie": cookie})
+    assert [p["id"] for p in json.loads(body)["pins"]] == [pin_id]
+    status, _, body = _request(port, "GET", "/api/board", headers={"Cookie": cookie})
+    assert [p["id"] for p in json.loads(body)["pins"]] == [pin_id]
+    # Served via /arb-pin/<id> with the sandbox CSP.
+    status, headers, body = _request(port, "GET", f"/arb-pin/{pin_id}", headers={"Cookie": cookie})
+    assert status == 200 and body == _PNG_BYTES
+    assert headers.get("content-type") == "image/png"
+    assert "sandbox" in headers.get("content-security-policy", "")
+    for bad in ("/arb-pin/abc", "/arb-pin/999", "/arb-pin/1/2"):
+        status, _, _ = _request(port, "GET", bad, headers={"Cookie": cookie})
+        assert status == 404, bad
+    status, _, _ = _request(port, "GET", f"/arb-pin/{pin_id}")
+    assert status == 401
+    # Label update via JSON POST.
+    json_headers = _auth_headers(port, cookie)
+    json_headers["Content-Type"] = "application/json"
+    status, _, body = _request(
+        port, "POST", "/api/pin-update", headers=json_headers,
+        body=json.dumps({"pin_id": pin_id, "label": "Nouveau"}).encode(),
+    )
+    assert status == 200 and json.loads(body)["label"] == "Nouveau"
+    status, _, _ = _request(
+        port, "POST", "/api/pin-update", headers=json_headers, body=json.dumps({"pin_id": "x"}).encode()
+    )
+    assert status == 400
+    status, _, _ = _request(
+        port, "POST", "/api/pin-update", headers=json_headers, body=json.dumps({"pin_id": 999, "label": "n"}).encode()
+    )
+    assert status == 400
+    # Delete via JSON POST; the file disappears too.
+    status, _, body = _request(
+        port, "POST", "/api/pin-delete", headers=json_headers, body=json.dumps({"pin_id": pin_id}).encode()
+    )
+    assert status == 200 and json.loads(body)["file_deleted"] is True
+    status, _, _ = _request(port, "GET", f"/arb-pin/{pin_id}", headers={"Cookie": cookie})
+    assert status == 404
+
+
+def test_pin_upload_cap_12_returns_409(auth) -> None:
+    _, port, _, cookie = auth
+    from stemma.desk_store import MAX_PINS
+
+    headers = _auth_headers(port, cookie)
+    headers["Content-Type"] = "image/png"
+    for index in range(MAX_PINS):
+        status, _, _ = _request(port, "POST", "/api/pin", headers=headers, body=_PNG_BYTES + bytes([index]))
+        assert status == 201
+    status, _, body = _request(port, "POST", "/api/pin", headers=headers, body=_PNG_BYTES + b"overflow")
+    assert status == 409
+    assert "Pin limit reached" in json.loads(body)["error"]
+
+
+def test_arb_request_more(auth) -> None:
+    _, port, state_dir, cookie = auth
+    from stemma import arbitration
+
+    arbitration.add_entry("V01-C01", "f", "q?", ["x"], state_dir=state_dir)
+    headers = _auth_headers(port, cookie)
+    headers["Content-Type"] = "application/json"
+    # CSRF enforced.
+    status, _, _ = _request(
+        port, "POST", "/api/arb-request-more", headers={"Cookie": cookie, "Content-Type": "application/json"},
+        body=json.dumps({"entry_id": "V01-C01", "tags": ["more_tc"]}).encode(),
+    )
+    assert status == 403
+    # Unknown entry -> 404.
+    status, _, _ = _request(
+        port, "POST", "/api/arb-request-more", headers=headers,
+        body=json.dumps({"entry_id": "V99-C99", "tags": ["more_tc"]}).encode(),
+    )
+    assert status == 404
+    # Valid request -> 201, surfaced on the board + summary.
+    status, _, body = _request(
+        port, "POST", "/api/arb-request-more", headers=headers,
+        body=json.dumps({"entry_id": "V01-C01", "tags": ["more_tc", "more_tc"], "text": "encore !"}).encode(),
+    )
+    assert status == 201
+    followup = json.loads(body)
+    assert followup["tags"] == ["more_tc"] and followup["status"] == "open"
+    # Invalid tag -> 400; empty request -> 400.
+    status, _, _ = _request(
+        port, "POST", "/api/arb-request-more", headers=headers,
+        body=json.dumps({"entry_id": "V01-C01", "tags": ["bogus"]}).encode(),
+    )
+    assert status == 400
+    status, _, _ = _request(
+        port, "POST", "/api/arb-request-more", headers=headers, body=json.dumps({"entry_id": "V01-C01"}).encode()
+    )
+    assert status == 400
+    status, _, body = _request(port, "GET", "/api/board", headers={"Cookie": cookie})
+    board = json.loads(body)
+    assert [f["entry_id"] for f in board["arb_followups"]] == ["V01-C01"]

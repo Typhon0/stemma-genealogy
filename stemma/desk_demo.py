@@ -175,6 +175,17 @@ def seed_demo(state_dir: str | Path) -> dict[str, Any]:
     )
     summary["arbitrations"].append(entry["id"])
 
+    # -- 1 handwriting example on the same entry (galerie « Exemples ») ------
+    example_path = generate_synthetic_scan(sd / "arbitration-crops" / "examples")
+    arbitration.add_example(
+        "V01-C01",
+        "Graphie du témoin (synthétique)",
+        str(example_path),
+        bbox={"x": 0.08, "y": 0.55, "w": 0.5, "h": 0.2, "unit": "normalized"},
+        note="Même main, page suivante (synthétique)",
+        state_dir=sd,
+    )
+
     return summary
 
 

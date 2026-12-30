@@ -531,13 +531,15 @@ def desk_enqueue(
     line_text: str | None = None,
     gedcom_consequence: str = "",
     who: str = "agent",
+    examples: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Enqueue human-desk work: search, outreach, decision, or word_crop arbitration.
 
     Non-verdict tool: it never answers, chooses, sends, or resolves anything.
     ``kind="lead"`` is refused (human-only CLI).  Word-crop image paths are
     confined to staging/, sources/ and crops/ with every symlink component
-    refused before resolution.
+    refused before resolution; the same confinement applies to every
+    ``examples[]`` image path.
     """
 
     from . import arbitration, desk_store
@@ -564,6 +566,21 @@ def desk_enqueue(
                 "Provide entry_id (V01-C01 style), field, question and competing readings",
             )
         safe_image = str(_assert_symlink_safe(image_path, _image_roots(cfg))) if image_path else None
+        safe_examples: list[dict[str, Any]] | None = None
+        if examples:
+            safe_examples = []
+            for raw_example in examples:
+                if not isinstance(raw_example, dict) or not str(raw_example.get("image_path") or "").strip():
+                    return _structured_error(
+                        "each example requires a non-empty image_path",
+                        "invalid_examples",
+                        "Provide examples as {label, image_path, bbox?, note?} mappings",
+                    )
+                confined = dict(raw_example)
+                confined["image_path"] = str(
+                    _assert_symlink_safe(str(raw_example["image_path"]), _image_roots(cfg))
+                )
+                safe_examples.append(confined)
         try:
             return arbitration.add_entry(
                 entry_id,
@@ -576,6 +593,7 @@ def desk_enqueue(
                 iiif_service_url=iiif_service_url,
                 line_text=line_text,
                 gedcom_consequence=gedcom_consequence,
+                examples=safe_examples,
                 config=cfg,
             )
         except (arbitration.ArbitrationError, ValueError) as exc:
@@ -651,15 +669,19 @@ def desk_inbox(view: str = "inbox", who: str = "", since: str | None = None) -> 
 def desk_update(
     item_id: str, action: str, text: str = "", who: str = "agent", ask_again: bool = False
 ) -> dict[str, Any]:
-    """Update a desk item: take, reply or close ONLY — never a verdict or resolution."""
+    """Update a desk item: take, reply, close or ack_followup ONLY — never a verdict.
+
+    ``ack_followup`` is not a verdict either: it marks an arbitration
+    follow-up request as seen, parsing ``item_id`` as the integer followup id.
+    """
 
     from . import desk_store
 
     cfg = _config()
     action_value = str(action or "").strip()
-    if action_value not in ("take", "reply", "close"):
+    if action_value not in ("take", "reply", "close", "ack_followup"):
         return _structured_error(
-            f"action must be one of ('take', 'reply', 'close'), got {action!r}",
+            f"action must be one of ('take', 'reply', 'close', 'ack_followup'), got {action!r}",
             "action_refused",
             "Verdicts (answer/choose/sent/resolve) are human-only; use the stemma desk CLI",
         )
@@ -668,6 +690,16 @@ def desk_update(
             return desk_store.take_item(item_id, who, config=cfg)
         if action_value == "reply":
             return desk_store.reply_item(item_id, text, who, role="agent", ask_again=ask_again, config=cfg)
+        if action_value == "ack_followup":
+            try:
+                followup_id = int(str(item_id).strip())
+            except ValueError:
+                return _structured_error(
+                    f"ack_followup requires an integer followup id, got {item_id!r}",
+                    "invalid_followup_id",
+                    "Pass the numeric arb_followups id (from desk_inbox) as item_id",
+                )
+            return desk_store.ack_arb_followup(followup_id, who=who, config=cfg)
         return desk_store.close_item(item_id, text, who, role="agent", config=cfg)
     except desk_store.DeskError as exc:
         return _structured_error(str(exc), "desk_error", "Check the item id and the required text")

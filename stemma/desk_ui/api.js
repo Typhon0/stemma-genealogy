@@ -69,6 +69,44 @@ export function uploadFile(itemId, file) {
   });
 }
 
+// -- Global pinboard & arb followups -----------------------------------------
+
+export function listPins() {
+  return request("GET", "/api/pins");
+}
+
+export function uploadPin(blob, { entryId = "", label = "" } = {}) {
+  return request("POST", "/api/pin", {
+    headers: {
+      "X-Desk-Entry-Id": entryId,
+      "X-Desk-Pin-Label": encodeURIComponent(label),
+      "Content-Type": "image/png",
+    },
+    body: blob,
+  });
+}
+
+export function updatePinLabel(pinId, label) {
+  return request("POST", "/api/pin-update", {
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ pin_id: pinId, label }),
+  });
+}
+
+export function deletePin(pinId) {
+  return request("POST", "/api/pin-delete", {
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ pin_id: pinId }),
+  });
+}
+
+export function requestMoreArbExamples(entryId, tags, text) {
+  return request("POST", "/api/arb-request-more", {
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ entry_id: entryId, tags, text }),
+  });
+}
+
 // SSE with graceful polling fallback. onBoard(stamp) is called on each
 // board event; onStatus(status) reports "sse" | "polling" | "closed".
 export function connectEvents(onBoard, onStatus) {

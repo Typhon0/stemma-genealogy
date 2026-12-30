@@ -89,6 +89,85 @@ def test_desk_enqueue_word_crop_and_symlink_refusal(desk_config, tmp_path: Path)
     assert bad["code"] == "arbitration_error"
 
 
+def test_desk_enqueue_word_crop_with_examples(desk_config, tmp_path: Path) -> None:
+    pytest.importorskip("PIL.Image")
+    from PIL import Image
+
+    scan = desk_config.staging_path / "scan.png"
+    Image.new("RGB", (200, 100), "white").save(scan)
+    example_img = desk_config.staging_path / "example.png"
+    Image.new("RGB", (80, 40), "white").save(example_img)
+    entry = server.desk_enqueue(
+        "word_crop",
+        entry_id="V01-C01",
+        field="word",
+        question="Which word?",
+        readings=["Dupont"],
+        image_path=str(scan),
+        examples=[
+            {"label": "Graphie A", "image_path": str(example_img), "bbox": [0.1, 0.1, 0.2, 0.2], "note": "net"},
+            {"label": "Graphie B", "image_path": str(example_img)},
+        ],
+    )
+    assert [e["label"] for e in entry["examples"]] == ["Graphie A", "Graphie B"]
+    assert entry["examples"][0]["image_sha256"]
+    # Every example image_path is confined to the image roots like image_path.
+    with pytest.raises(RepoGuardError):
+        server.desk_enqueue(
+            "word_crop",
+            entry_id="V01-C02",
+            field="f",
+            question="q?",
+            readings=["x"],
+            examples=[{"label": "L", "image_path": "/etc/passwd"}],
+        )
+    link = desk_config.staging_path / "ex-link.png"
+    link.symlink_to(example_img)
+    with pytest.raises(RepoGuardError):
+        server.desk_enqueue(
+            "word_crop",
+            entry_id="V01-C03",
+            field="f",
+            question="q?",
+            readings=["x"],
+            examples=[{"label": "L", "image_path": str(link)}],
+        )
+    # An example without image_path is a structured error, not a crash.
+    bad = server.desk_enqueue(
+        "word_crop", entry_id="V01-C04", field="f", question="q?", readings=["x"], examples=[{"label": "L"}]
+    )
+    assert bad["code"] == "invalid_examples"
+    # Too many examples -> structured arbitration error.
+    many = server.desk_enqueue(
+        "word_crop",
+        entry_id="V01-C05",
+        field="f",
+        question="q?",
+        readings=["x"],
+        examples=[{"label": f"L{i}", "image_path": str(example_img)} for i in range(13)],
+    )
+    assert many["code"] == "arbitration_error"
+
+
+def test_desk_update_ack_followup(desk_config) -> None:
+    from stemma import desk_store
+
+    desk_store.add_arb_followup("V01-C01", tags=["more_tc"], text="encore", config=desk_config)
+    followup = desk_store.list_arb_followups(config=desk_config)[0]
+    acked = server.desk_update(str(followup["id"]), "ack_followup", who="agent")
+    assert acked["status"] == "acked" and acked["acked_at"]
+    assert desk_store.list_arb_followups(config=desk_config) == []
+    # Non-integer item_id -> structured error; unknown id -> desk_error.
+    bad_id = server.desk_update("not-an-int", "ack_followup")
+    assert bad_id["code"] == "invalid_followup_id"
+    unknown = server.desk_update("999", "ack_followup")
+    assert unknown["code"] == "desk_error"
+    # ack_followup is NOT a verdict: the refusal list is unchanged otherwise.
+    for action in ("answer", "choose", "sent", "resolve", "resolve_entry", "resolve_pause", "park", "undo", "lead"):
+        result = server.desk_update("S001", action, text="x")
+        assert result["code"] == "action_refused", action
+
+
 def test_desk_inbox_views_and_since(desk_config) -> None:
     server.desk_enqueue("search", site="geneanet", surname="Dupont")
     summary = server.desk_inbox("summary")

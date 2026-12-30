@@ -44,6 +44,18 @@ def _desk_access_args(args: argparse.Namespace) -> dict[str, Any]:
     return {"host": host, "auth": auth, "allowed_hosts": args.allow_host}
 
 
+def _parse_bbox(text: str) -> list[float]:
+    """Parse a ``X,Y,W,H`` bbox argument into four floats."""
+
+    parts = [part.strip() for part in str(text).split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"bbox must be X,Y,W,H (4 comma-separated numbers), got {text!r}")
+    try:
+        return [float(part) for part in parts]
+    except ValueError as exc:
+        raise ValueError(f"bbox values must be numbers, got {text!r}") from exc
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="stemma", description="Stemma genealogy research framework")
     parser.add_argument("--root", default=None, help="Repository root (or set STEMMA_REPO_ROOT)")
@@ -164,6 +176,13 @@ def _parser() -> argparse.ArgumentParser:
     arbitration_resolve.add_argument("reference")
     arbitration_resolve.add_argument("--note", default="")
     _add_root(arbitration_resolve)
+    arbitration_example = arbitration_sub.add_parser("add-example", help="Append a handwriting example to an entry")
+    arbitration_example.add_argument("entry_id")
+    arbitration_example.add_argument("--label", required=True)
+    arbitration_example.add_argument("--image-path", required=True)
+    arbitration_example.add_argument("--bbox", help="X,Y,W,H (normalized 0..1 or pixel)")
+    arbitration_example.add_argument("--note", default="")
+    _add_root(arbitration_example)
 
     phase2 = subcommands.add_parser("phase2", help="Plan or apply a guarded phase-2 manifest")
     phase2_sub = phase2.add_subparsers(dest="phase2_command", required=True)
@@ -810,7 +829,7 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
             return hitl_status(cfg), 0
         return resolve_pause(args.pause_id_or_portal, args.allowed_continuation, args.note, config=cfg), 0
     if command == "arbitration":
-        from .arbitration import add_entry, list_entries, resolve_entry
+        from .arbitration import add_entry, add_example, list_entries, resolve_entry
 
         cfg = _config(args)
         if args.arbitration_command == "list":
@@ -825,6 +844,16 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
                 args.gedcom_consequence,
                 config=cfg,
                 reference=args.reference,
+            ), 0
+        if args.arbitration_command == "add-example":
+            bbox = _parse_bbox(args.bbox) if args.bbox else None
+            return add_example(
+                args.entry_id,
+                args.label,
+                args.image_path,
+                bbox=bbox,
+                note=args.note,
+                config=cfg,
             ), 0
         return resolve_entry(args.entry_id, args.decision, args.reference, note=args.note, config=cfg), 0
     if command == "phase2":

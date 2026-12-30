@@ -38,11 +38,20 @@ Most genealogy scripts scrape first and ask questions later. Stemma inverts that
   change events as JSON lines.
 - **Paleography studio & offline answers (Lot 3).** Arbitration cards lazy-load
   `canvas.js` (pan/zoom/deskew tilt, contrast/brightness/negative, blind reading
-  mode, pinned reference snippets, bbox highlight, sibling jumps) and
+  mode, bbox highlight, sibling jumps) and
   `stemma desk export --out sheet.html` produces a self-contained offline answer
   sheet (crop-only data URIs, hash-pinned CSP, masked living-person warnings);
   `stemma desk import reponses.json` re-applies answers idempotently through the
-  same validation as the live API (`desk.db` schema v2 `imported_keys`).
+  same validation as the live API (`desk.db` schema v3 `imported_keys`).
+- **Human Review upgrades (v2).** Arbitration entries carry up to 12 handwriting
+  `examples` (append-only `example_added` events, `stemma arbitration add-example`
+  or `desk_enqueue(examples=...)`); the studio adds a server-synced global
+  pinboard (12 PNG pins max, 512 KiB each, shared across devices), zoom-to-word /
+  hide-frame / reset-view precision controls, clickable competing readings, an
+  always-visible examples gallery (even in blind mode), and « ask the agent for
+  more examples » followups (`arb_followups`, acked via
+  `desk_update(action="ack_followup")`) badged « En attente de l'agent » on the
+  queue card.
 - **Synthetic-safe by design.** The repo, tests, and templates use only fictional
   identities (`Jean Dupont`, `Marie Martin`, `Commune-Test`, `example.test`).
 
@@ -195,9 +204,9 @@ Annotations are read directly from `stemma/server.py`.
 | `claims_summary` | Event-sourced claims summary (`include_items` paginates + redacts living names) | true | false | true | false |
 | `claims_record` | Append claim evidence (`create`/`add_source`/`add_review`; never `set_status`) | false | false | false | false |
 | `search_links` | Pre-filled human search links (no network) | true | false | true | false |
-| `desk_enqueue` | Enqueue desk work: search/outreach/decision/word_crop | false | false | false | false |
+| `desk_enqueue` | Enqueue desk work: search/outreach/decision/word_crop (word_crop accepts `examples[]`) | false | false | false | false |
 | `desk_inbox` | Read the human desk inbox (4 views) | true | false | true | false |
-| `desk_update` | Take / reply / close a desk item (never a verdict) | false | false | false | false |
+| `desk_update` | Take / reply / close a desk item, or `ack_followup` (never a verdict) | false | false | false | false |
 | `phase2_plan` | Compact host-path-free phase-2 plan + `plan_sha256` | true | false | true | false |
 | `phase2_apply` | Apply the plan (opt-in via `phase2.allow_mcp_apply`) | false | true | false | false |
 | `enhance_crop` | Create a verified act crop | false | false | false | false |
@@ -233,7 +242,7 @@ rollback. `stemma desk service install` renders a systemd `--user` unit
 | `date` | Convert a French Republican date |
 | `budget` | Manage the vision budget (`init`/`status`/`extend`) |
 | `hitl` | Inspect or resolve HITL pauses (`status`/`resolve`) |
-| `arbitration` | Manage reading arbitration (`list`/`add`/`resolve`) |
+| `arbitration` | Manage reading arbitration (`list`/`add`/`add-example`/`resolve`) |
 | `phase2` | Plan or apply a guarded phase-2 manifest (`plan`/`apply`; non-dry-run asks for TTY confirmation outside phase 2) |
 | `audit-staged` | Audit explicit Git staged paths |
 | `sas` | Staging-only storage actions (`purge`) |
@@ -323,8 +332,8 @@ stemma/
 │   ├── source_integrity.py # Magic-byte/MIME, no-clobber writes
 │   ├── state_io.py      # file_lock, atomic_write_json, append_jsonl
 │   ├── hitl.py          # Human-in-the-loop pauses
-│   ├── arbitration.py   # Append-only Vxx-Cxx arbitration (reading + word_crop)
-│   ├── desk_store.py    # Human desk queue: SQLite WAL store (state/desk.db, schema v2)
+│   ├── arbitration.py   # Append-only Vxx-Cxx arbitration (reading + word_crop + examples)
+│   ├── desk_store.py    # Human desk queue: SQLite WAL store (state/desk.db, schema v3)
 │   ├── desk_server.py   # Loopback HTTP/SSE server (127.0.0.1 only, Lot 2)
 │   ├── desk_export.py   # Offline HTML export + idempotent import (Lot 3)
 │   ├── desk_demo.py     # Synthetic demo seed (fictional identities only)

@@ -33,6 +33,7 @@ import os
 import re
 import sqlite3
 import stat
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,12 +45,16 @@ from .search_links import build_query, list_sites
 from .source_integrity import detect_mime_magic
 from .state_io import now_iso, read_jsonl
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_WHY = 320
 MAX_OPTIONS = 8
 MIN_OPTIONS = 2
 DEFAULT_MAX_UPLOAD_MB = 25
 DEFAULT_KEEP_FILES_DAYS = 30
+MAX_PINS = 12
+MAX_PIN_BYTES = 512 * 1024
+MAX_PIN_LABEL = 60
+FOLLOWUP_TAGS = ("same_officer", "same_witness", "more_tc", "sharper_scan")
 
 _KINDS = ("search", "outreach", "decision", "lead")
 _STATUSES = ("open", "answered", "parked", "closed")
@@ -63,6 +68,32 @@ _IMPORTED_KEYS_DDL = """
         key TEXT PRIMARY KEY,
         item_id TEXT,
         applied_at TEXT NOT NULL
+    )
+    """
+
+_ARB_FOLLOWUPS_DDL = """
+    CREATE TABLE IF NOT EXISTS arb_followups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entry_id TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        text TEXT NOT NULL DEFAULT '',
+        who TEXT NOT NULL DEFAULT 'human',
+        flags_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT NOT NULL,
+        acked_at TEXT
+    )
+    """
+
+_ARB_PINS_DDL = """
+    CREATE TABLE IF NOT EXISTS arb_pins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entry_id TEXT NOT NULL DEFAULT '',
+        label TEXT NOT NULL DEFAULT '',
+        filename TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_at TEXT NOT NULL
     )
     """
 
@@ -159,6 +190,10 @@ def _files_dir(config: Any = None, state_dir: str | Path | None = None) -> Path:
     return _state_dir(config, state_dir) / "desk-files"
 
 
+def _pins_dir(config: Any = None, state_dir: str | Path | None = None) -> Path:
+    return _files_dir(config, state_dir) / "pins"
+
+
 def _desk_setting(config: Any, key: str, default: Any) -> Any:
     """Read one ``desk:`` setting, falling back to the zero-config default."""
 
@@ -191,9 +226,10 @@ def _check_version(conn: sqlite3.Connection) -> int:
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Create or migrate the schema inside the caller's write transaction (idempotent).
 
-    v0 -> v2 creates every table fresh.  v1 -> v2 is strictly additive: the
-    ``imported_keys`` idempotency table is created and ``user_version`` bumped,
-    with zero data loss on existing items/messages/attachments/events.
+    v0 -> v3 creates every table fresh.  v1 -> v3 and v2 -> v3 are strictly
+    additive: the ``imported_keys`` idempotency table (v2) and the
+    ``arb_followups`` / ``arb_pins`` tables (v3) are created when missing and
+    ``user_version`` bumped, with zero data loss on existing rows.
     """
 
     version = _check_version(conn)
@@ -204,6 +240,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             conn.execute(statement)
     elif version == 1:
         conn.execute(_IMPORTED_KEYS_DDL)
+    if version < 3:
+        conn.execute(_ARB_FOLLOWUPS_DDL)
+        conn.execute(_ARB_PINS_DDL)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
 
@@ -1343,6 +1382,288 @@ def record_imported_key(
 
 
 # ---------------------------------------------------------------------------
+# Arbitration followups (schema v3): human asks the agent for more examples
+# ---------------------------------------------------------------------------
+
+
+def _row_to_followup(row: Mapping[str, Any]) -> dict[str, Any]:
+    followup = dict(row)
+    followup["tags"] = _parse_json(followup.pop("tags_json", None), [])
+    followup["flags"] = _parse_json(followup.pop("flags_json", None), [])
+    return followup
+
+
+def add_arb_followup(
+    entry_id: str,
+    *,
+    tags: Sequence[str] = (),
+    text: str = "",
+    who: str = "human",
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Record a human request for more examples on an arbitration entry.
+
+    Requires a non-empty ``entry_id`` and at least one valid tag (deduped,
+    order preserved) OR a non-empty ``text``.  The text is audited with
+    ``inspect_text`` (flags stored, never blocked).  The row insert and its
+    ``events`` record share one ``BEGIN IMMEDIATE`` transaction so SSE
+    clients wake up atomically.
+    """
+
+    entry_text = str(entry_id or "").strip()
+    if not entry_text:
+        raise DeskError("entry_id is required")
+    seen: set[str] = set()
+    valid_tags: list[str] = []
+    for tag in tags or ():
+        tag_text = str(tag).strip()
+        if tag_text not in FOLLOWUP_TAGS:
+            raise DeskError(f"unknown followup tag {tag!r}; expected one of {FOLLOWUP_TAGS}")
+        if tag_text not in seen:
+            seen.add(tag_text)
+            valid_tags.append(tag_text)
+    note_text = str(text or "").strip()
+    if not valid_tags and not note_text:
+        raise DeskError("at least one valid tag or a non-empty text is required")
+    flags = inspect_text(note_text)["flags"] if note_text else []
+    who_text = str(who or "human").strip() or "human"
+    with _writing(config, state_dir) as conn:
+        cursor = conn.execute(
+            "INSERT INTO arb_followups (entry_id, tags_json, text, who, flags_json, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, 'open', ?)",
+            (entry_text, json.dumps(valid_tags), note_text, who_text, json.dumps(list(flags)), now_iso()),
+        )
+        followup_id = int(cursor.lastrowid)
+        _log_event(conn, "arb_followup_add", entry_text)
+        row = conn.execute("SELECT * FROM arb_followups WHERE id = ?", (followup_id,)).fetchone()
+        return _row_to_followup(row)
+
+
+def list_arb_followups(
+    *,
+    status: str | None = "open",
+    entry_id: str | None = None,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """List arbitration followups, optionally filtered by status/entry."""
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(str(status))
+    if entry_id:
+        clauses.append("entry_id = ?")
+        params.append(str(entry_id))
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    with _reading(config, state_dir) as conn:
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(f"SELECT * FROM arb_followups{where} ORDER BY id", params).fetchall()
+        except sqlite3.OperationalError:
+            return []  # pre-v3 database, never migrated by a write yet
+        return [_row_to_followup(row) for row in rows]
+
+
+def ack_arb_followup(
+    followup_id: int,
+    *,
+    who: str = "agent",
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Mark a followup as acked (agent saw it); records an event for SSE."""
+
+    with _writing(config, state_dir) as conn:
+        row = conn.execute("SELECT * FROM arb_followups WHERE id = ?", (int(followup_id),)).fetchone()
+        if row is None:
+            raise DeskError(f"Unknown arb followup: {followup_id}")
+        conn.execute(
+            "UPDATE arb_followups SET status = 'acked', acked_at = ? WHERE id = ?",
+            (now_iso(), row["id"]),
+        )
+        _log_event(conn, "arb_followup_ack", str(row["entry_id"]))
+        updated = conn.execute("SELECT * FROM arb_followups WHERE id = ?", (row["id"],)).fetchone()
+        return _row_to_followup(updated)
+
+
+# ---------------------------------------------------------------------------
+# Global server-side pins (schema v3): PNG snippets shared across devices
+# ---------------------------------------------------------------------------
+
+_PIN_FILENAME_RE = re.compile(r"[0-9a-f]{32}\.png")
+
+
+def _row_to_pin(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Pin metadata for API responses — NEVER includes the host filename."""
+
+    return {
+        "id": int(row["id"]),
+        "entry_id": str(row["entry_id"] or ""),
+        "label": str(row["label"] or ""),
+        "sha256": str(row["sha256"]),
+        "size_bytes": int(row["size_bytes"]),
+        "created_at": str(row["created_at"]),
+    }
+
+
+def add_pin_bytes(
+    data: bytes,
+    *,
+    entry_id: str = "",
+    label: str = "",
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Store one PNG pin atomically: file under ``desk-files/pins/`` + DB row.
+
+    The PNG magic bytes are verified, the size is capped at
+    ``MAX_PIN_BYTES`` and the pin count at ``MAX_PINS`` (checked inside
+    ``BEGIN IMMEDIATE``).  The file is written with
+    ``O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW`` (0o600) under a random uuid4
+    name; if the DB insert fails the file is removed again.  The returned
+    metadata never contains absolute host paths.
+    """
+
+    if not data:
+        raise DeskError("empty pins are refused")
+    if len(data) > MAX_PIN_BYTES:
+        raise DeskError(f"Pin exceeds the {MAX_PIN_BYTES} byte limit ({len(data)} bytes)")
+    if detect_mime_magic(data) != "image/png":
+        raise DeskError("Pins must be PNG images (magic bytes check failed)")
+    digest = hashlib.sha256(data).hexdigest()
+    entry_text = str(entry_id or "").strip()
+    label_text = str(label or "").strip()[:MAX_PIN_LABEL]
+    pins_dir = _pins_dir(config, state_dir)
+    if pins_dir.is_symlink():
+        raise DeskError(f"Refusing a symlinked pins directory: {pins_dir}")
+    pins_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(pins_dir, 0o700)
+    filename = f"{uuid.uuid4().hex}.png"
+    destination = pins_dir / filename
+    with _writing(config, state_dir) as conn:
+        count = int(conn.execute("SELECT COUNT(*) FROM arb_pins").fetchone()[0])
+        if count >= MAX_PINS:
+            raise DeskError(f"Pin limit reached ({MAX_PINS})")
+        created = False
+        try:
+            fd = os.open(
+                destination,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            created = True
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            cursor = conn.execute(
+                "INSERT INTO arb_pins (entry_id, label, filename, sha256, size_bytes, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (entry_text, label_text, filename, digest, len(data), now_iso()),
+            )
+            pin_id = int(cursor.lastrowid)
+            _log_event(conn, "pin_add", entry_text or None)
+        except BaseException:
+            if created and os.path.lexists(destination):
+                destination.unlink()
+            raise
+        row = conn.execute("SELECT * FROM arb_pins WHERE id = ?", (pin_id,)).fetchone()
+        return _row_to_pin(row)
+
+
+def list_pins(*, config: Any = None, state_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """List all pins (metadata only, zero host paths)."""
+
+    with _reading(config, state_dir) as conn:
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute("SELECT * FROM arb_pins ORDER BY id").fetchall()
+        except sqlite3.OperationalError:
+            return []  # pre-v3 database, never migrated by a write yet
+        return [_row_to_pin(row) for row in rows]
+
+
+def get_pin(
+    pin_id: int,
+    *,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> tuple[dict[str, Any], Path] | None:
+    """Return ``(metadata, file_path)`` for one pin, or None when missing.
+
+    The stored filename is server-generated (uuid4 hex + ``.png``); anything
+    else is refused so a corrupted row can never become a path traversal.
+    """
+
+    with _reading(config, state_dir) as conn:
+        if conn is None:
+            return None
+        try:
+            row = conn.execute("SELECT * FROM arb_pins WHERE id = ?", (int(pin_id),)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None:
+            return None
+        meta = _row_to_pin(row)
+        filename = str(row["filename"])
+    if not _PIN_FILENAME_RE.fullmatch(filename):
+        return None
+    return meta, _pins_dir(config, state_dir) / filename
+
+
+def update_pin_label(
+    pin_id: int,
+    label: str,
+    *,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Rename a pin (stripped, max 60 chars); records an event for SSE."""
+
+    label_text = str(label or "").strip()
+    if len(label_text) > MAX_PIN_LABEL:
+        raise DeskError(f"pin label must be at most {MAX_PIN_LABEL} characters, got {len(label_text)}")
+    with _writing(config, state_dir) as conn:
+        row = conn.execute("SELECT * FROM arb_pins WHERE id = ?", (int(pin_id),)).fetchone()
+        if row is None:
+            raise DeskError(f"Unknown pin: {pin_id}")
+        conn.execute("UPDATE arb_pins SET label = ? WHERE id = ?", (label_text, row["id"]))
+        _log_event(conn, "pin_update", str(row["entry_id"] or "") or None)
+        updated = conn.execute("SELECT * FROM arb_pins WHERE id = ?", (row["id"],)).fetchone()
+        return _row_to_pin(updated)
+
+
+def delete_pin(
+    pin_id: int,
+    *,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Delete a pin row and its PNG file (safe unlink: no symlink follow)."""
+
+    with _writing(config, state_dir) as conn:
+        row = conn.execute("SELECT * FROM arb_pins WHERE id = ?", (int(pin_id),)).fetchone()
+        if row is None:
+            raise DeskError(f"Unknown pin: {pin_id}")
+        conn.execute("DELETE FROM arb_pins WHERE id = ?", (row["id"],))
+        _log_event(conn, "pin_delete", str(row["entry_id"] or "") or None)
+        meta = _row_to_pin(row)
+        filename = str(row["filename"])
+    file_deleted = False
+    if _PIN_FILENAME_RE.fullmatch(filename):
+        stored = _pins_dir(config, state_dir) / filename
+        if stored.is_file() and not stored.is_symlink():
+            stored.unlink()
+            file_deleted = True
+    return {**meta, "deleted": True, "file_deleted": file_deleted}
+
+
+# ---------------------------------------------------------------------------
 # Read bridges
 # ---------------------------------------------------------------------------
 
@@ -1478,6 +1799,8 @@ def get_board_snapshot(
         "items": items,
         "hitl_pauses": hitl.get_active_pauses(config=None, state_dir=sd),
         "arbitrations": arbitration.list_entries(config=None, state_dir=sd),
+        "arb_followups": list_arb_followups(status="open", config=config, state_dir=state_dir),
+        "pins": list_pins(config=config, state_dir=state_dir),
         "event_seq": event_seq,
         "living_status": {key: living_summary.get(key) for key in ("exists", "stale", "count", "reason")},
     }
@@ -1537,6 +1860,7 @@ def get_inbox_view(
 
     active_pauses = hitl.get_active_pauses(config=None, state_dir=sd)
     open_arbitrations = arbitration.list_entries(config=None, state_dir=sd, status="open")
+    open_followups = list_arb_followups(status="open", config=config, state_dir=state_dir)
 
     if view_value == "summary":
         living_summary = living.living_status(config=config, state_dir=sd)
@@ -1545,6 +1869,7 @@ def get_inbox_view(
             **counts,
             "active_hitl_pauses": len(active_pauses),
             "open_arbitrations": len(open_arbitrations),
+            "open_arb_followups": len(open_followups),
             "event_seq": event_seq,
             "living_status": {key: living_summary.get(key) for key in ("exists", "stale", "count", "reason")},
         }
@@ -1566,6 +1891,7 @@ def get_inbox_view(
             "items": items,
             "resolved_pauses": resolved_pauses,
             "resolved_arbitrations": resolved_arbitrations,
+            "arb_followups": open_followups,
             "since": since,
             "event_seq": event_seq,
         }
@@ -1591,6 +1917,16 @@ def get_inbox_view(
         lines.append("Answered awaiting claim (ready human answers):")
         for item in answered_items[:10]:
             lines.append(f"- {item['id']} [{item['kind']}] {item['title']}")
+    if open_followups:
+        lines.append("Open arb followups (agent action requested):")
+        for followup in open_followups[:10]:
+            line = f"- #{followup['id']} {followup['entry_id']}"
+            tags = followup.get("tags") or []
+            if tags:
+                line += f" [{', '.join(str(tag) for tag in tags)}]"
+            if followup.get("text"):
+                line += f" — {followup['text']}"
+            lines.append(line)
     return {"view": "handoff", "text": "\n".join(lines), "event_seq": event_seq}
 
 
@@ -1615,25 +1951,35 @@ def _view_items(conn: sqlite3.Connection, view: str, who: str) -> list[dict[str,
 __all__ = [
     "DEFAULT_KEEP_FILES_DAYS",
     "DEFAULT_MAX_UPLOAD_MB",
+    "FOLLOWUP_TAGS",
+    "MAX_PIN_BYTES",
+    "MAX_PINS",
     "MAX_WHY",
     "SCHEMA_VERSION",
     "DeskError",
+    "ack_arb_followup",
+    "add_arb_followup",
     "add_attachment",
     "add_lead",
+    "add_pin_bytes",
     "answer_search",
     "choose_decision",
     "clean_attachments",
     "close_item",
     "delete_attachment",
+    "delete_pin",
     "enqueue_decision",
     "enqueue_search",
     "get_board_snapshot",
     "get_inbox_view",
     "get_item",
+    "get_pin",
     "has_imported_key",
     "latest_event_seq",
+    "list_arb_followups",
     "list_attachments",
     "list_items",
+    "list_pins",
     "mark_sent",
     "park_item",
     "record_imported_key",
@@ -1642,4 +1988,5 @@ __all__ = [
     "take_item",
     "undo_item",
     "unpark_item",
+    "update_pin_label",
 ]

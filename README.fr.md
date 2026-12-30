@@ -74,13 +74,23 @@ Jean Dupont, Marie Martin et Commune-Test.
   proprement ; `stemma desk watch` diffuse les changements en lignes JSON.
 - **Studio de paléographie & réponses hors ligne (Lot 3).** Les cartes
 d'arbitrage chargent à la demande `canvas.js` (pan/zoom/inclinaison, contraste/
-luminosité/négatif, mode lecture aveugle, extraits épinglés, surbrillance de la
+luminosité/négatif, mode lecture aveugle, surbrillance de la
 boîte englobante, sauts entre entrées sœurs) et `stemma desk export --out
 feuille.html` produit une feuille de réponses hors ligne autonome (data URI
 limitées aux crops, CSP épinglée par hash SHA-256, avertissements personnes
 vivantes masqués) ; `stemma desk import reponses.json` réapplique les réponses
-de façon idempotente via les mêmes validations que l'API live (schéma v2 de
+de façon idempotente via les mêmes validations que l'API live (schéma v3 de
 `desk.db`, table `imported_keys`).
+- **Améliorations Human Review (v2).** Les entrées d'arbitrage portent jusqu'à
+  12 `examples` de graphie (événements append-only `example_added`, via
+  `stemma arbitration add-example` ou `desk_enqueue(examples=...)`) ; le studio
+  ajoute une planche d'épingles globale synchronisée serveur (12 épingles PNG
+  max, 512 Kio chacune, partagée entre appareils), des contrôles de précision
+  (zoom sur le mot, masquer/afficher le cadre, réinitialiser la vue), des
+  lectures concurrentes cliquables, une galerie d'exemples toujours visible
+  (même en mode aveugle) et des demandes « plus d'exemples à l'agent »
+  (`arb_followups`, acquittées via `desk_update(action="ack_followup")`)
+  badgées « En attente de l'agent » sur la carte de file.
 
 La phase 1 est une transcription littérale. Avant de clore un acte, couvrez
 l’officier, les signatures et la continuation. Les lectures concurrentes sont

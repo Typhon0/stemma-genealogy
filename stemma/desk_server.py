@@ -318,6 +318,9 @@ def _bind_port(config: Any, port: int | None, bind_host: str = "127.0.0.1") -> i
         if candidate > 65535:
             break
         with socket_module.socket(socket_module.AF_INET, socket_module.SOCK_STREAM) as probe:
+            # Match HTTPServer.allow_reuse_address so restarts reclaim the
+            # configured port instead of bumping to port+1 on TIME_WAIT.
+            probe.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_REUSEADDR, 1)
             try:
                 probe.bind((bind_host, candidate))
             except OSError:
@@ -801,6 +804,8 @@ class DeskHandler(BaseHTTPRequestHandler):
             self._handle_api_handoff()
         elif path == "/api/phase2-plan":
             self._handle_api_phase2_plan()
+        elif path == "/api/pins":
+            self._handle_api_pins()
         elif path == "/events":
             self._handle_events()
         elif path.startswith("/file/"):
@@ -809,6 +814,10 @@ class DeskHandler(BaseHTTPRequestHandler):
             self._handle_arb_crop(path[len("/arb-crop/") :])
         elif path.startswith("/arb-scan/"):
             self._handle_arb_scan(path[len("/arb-scan/") :])
+        elif path.startswith("/arb-example/"):
+            self._handle_arb_example(path[len("/arb-example/") :])
+        elif path.startswith("/arb-pin/"):
+            self._handle_arb_pin(path[len("/arb-pin/") :])
         else:
             self._send_error_json(404, "Not found")
 
@@ -828,6 +837,23 @@ class DeskHandler(BaseHTTPRequestHandler):
             if not self._require_browser_post():
                 return
             self._handle_upload()
+        elif path == "/api/pin":
+            # Raw binary PNG pin upload — handled before any JSON body parsing.
+            if not self._require_browser_post():
+                return
+            self._handle_pin_upload()
+        elif path == "/api/pin-update":
+            if not self._require_browser_post():
+                return
+            self._handle_pin_update()
+        elif path == "/api/pin-delete":
+            if not self._require_browser_post():
+                return
+            self._handle_pin_delete()
+        elif path == "/api/arb-request-more":
+            if not self._require_browser_post():
+                return
+            self._handle_arb_request_more()
         elif path == "/api/phase2-apply":
             if not self._require_browser_post():
                 return
@@ -917,6 +943,17 @@ class DeskHandler(BaseHTTPRequestHandler):
 
         view = desk_store.get_inbox_view("handoff", config=self.desk.config, state_dir=self.desk.state_dir)
         self._send_json(200, view)
+
+    def _handle_api_pins(self) -> None:
+        """GET /api/pins — global pinboard metadata (zero host paths)."""
+
+        if not self._require_session():
+            return
+        from . import desk_store
+
+        desk = self.desk
+        pins = desk_store.list_pins(config=desk.config, state_dir=desk.state_dir)
+        self._send_json(200, {"pins": pins})
 
     def _phase2_config(self) -> StemmaConfig:
         """Resolve the StemmaConfig for the phase-2 endpoints."""
@@ -1170,6 +1207,93 @@ class DeskHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_sandboxed_image(self, data: bytes, filename: str, fallback: str) -> None:
+        """Image bytes under the sandbox CSP; attachment unless inline raster."""
+
+        from .source_integrity import detect_mime_magic
+
+        magic_mime = detect_mime_magic(data[:4096])
+        inline = magic_mime in _INLINE_MIME
+        safe_filename = "".join(c for c in filename if c.isalnum() or c in "._-") or fallback
+        self.send_response(200)
+        self._send_security_headers(sandbox=True)
+        self.send_header("Content-Type", magic_mime if inline else "application/octet-stream")
+        self.send_header("Content-Disposition", f'{"inline" if inline else "attachment"}; filename="{safe_filename}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_arb_example(self, rest: str) -> None:
+        """GET /arb-example/<entry_id>/<idx> — same confinement as /arb-scan/."""
+
+        if not self._require_session():
+            return
+        parts = rest.split("/")
+        if len(parts) != 2:
+            self._send_error_json(404, "Not found")
+            return
+        entry_id, index_text = parts
+        try:
+            index = int(index_text)
+        except ValueError:
+            self._send_error_json(404, "Not found")
+            return
+        entry = self._arb_entry(entry_id)
+        if entry is None:
+            self._send_error_json(404, "Not found")
+            return
+        examples = entry.get("examples")
+        if not isinstance(examples, list) or not 0 <= index < len(examples):
+            self._send_error_json(404, "Not found")
+            return
+        example = examples[index]
+        image_path = example.get("image_path") if isinstance(example, dict) else None
+        if not image_path:
+            self._send_error_json(404, "Not found")
+            return
+        try:
+            data, filename = _confined_read(Path(str(image_path)), self._arb_roots(), 100 * 1024 * 1024)
+        except (PermissionError, OSError) as exc:
+            self._send_error_json(404, str(exc))
+            return
+        self._send_sandboxed_image(data, filename, "example")
+
+    def _handle_arb_pin(self, pin_id_text: str) -> None:
+        """GET /arb-pin/<pin_id> — one pin PNG, confined to desk-files/pins."""
+
+        if not self._require_session():
+            return
+        from . import desk_store
+        from .source_integrity import detect_mime_magic
+
+        try:
+            pin_id = int(pin_id_text)
+        except ValueError:
+            self._send_error_json(404, "Not found")
+            return
+        desk = self.desk
+        found = desk_store.get_pin(pin_id, config=desk.config, state_dir=desk.state_dir)
+        if found is None:
+            self._send_error_json(404, "Not found")
+            return
+        meta, path = found
+        pins_root = desk.state_dir / "desk-files" / "pins"
+        try:
+            data, _filename = _confined_read(path, (pins_root,), desk_store.MAX_PIN_BYTES)
+        except (PermissionError, OSError) as exc:
+            self._send_error_json(404, str(exc))
+            return
+        if detect_mime_magic(data[:4096]) != "image/png":
+            self._send_error_json(404, "Not found")
+            return
+        self.send_response(200)
+        self._send_security_headers(sandbox=True)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Disposition", f'inline; filename="pin-{meta["id"]}.png"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     # -- internal (CLI-only) --------------------------------------------------
 
     def _handle_internal_ticket(self) -> None:
@@ -1391,6 +1515,145 @@ class DeskHandler(BaseHTTPRequestHandler):
             return
         desk.notify_mutation()
         self._send_json(200, result)
+
+    # -- pins & arb followups --------------------------------------------------
+
+    @staticmethod
+    def _json_int(body: dict[str, Any], key: str) -> int | None:
+        """Strict integer field from a JSON body (bools and floats refused)."""
+
+        value = body.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    def _handle_pin_upload(self) -> None:
+        """POST /api/pin — raw binary PNG upload, bounded in-memory read."""
+
+        from . import desk_store
+
+        desk = self.desk
+        content_length_header = self.headers.get("Content-Length")
+        if content_length_header is None:
+            self._send_error_json(411, "Length Required", close=True)
+            return
+        try:
+            content_length = int(content_length_header)
+        except ValueError:
+            self._send_error_json(411, "Length Required", close=True)
+            return
+        if content_length < 0:
+            self._send_error_json(411, "Length Required", close=True)
+            return
+        if content_length > desk_store.MAX_PIN_BYTES:
+            # Reject BEFORE reading any body bytes.
+            self._send_error_json(413, "Payload Too Large", close=True)
+            return
+        if content_length == 0:
+            self._send_error_json(400, "Empty upload")
+            return
+        chunks: list[bytes] = []
+        remaining = content_length
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                self._send_error_json(400, "Short read: connection closed mid-upload", close=True)
+                return
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        entry_id = self.headers.get("X-Desk-Entry-Id", "").strip()
+        label = unquote(self.headers.get("X-Desk-Pin-Label", ""))
+        try:
+            result = desk_store.add_pin_bytes(
+                b"".join(chunks),
+                entry_id=entry_id,
+                label=label,
+                config=desk.config,
+                state_dir=desk.state_dir,
+            )
+        except desk_store.DeskError as exc:
+            status = 409 if "Pin limit reached" in str(exc) else 400
+            self._send_error_json(status, str(exc))
+            return
+        desk.notify_mutation()
+        self._send_json(201, result)
+
+    def _handle_pin_update(self) -> None:
+        """POST /api/pin-update — JSON ``{pin_id, label}``."""
+
+        from . import desk_store
+
+        desk = self.desk
+        body = self._read_json_body()
+        if body is None:
+            self._send_error_json(400, "Invalid JSON body")
+            return
+        pin_id = self._json_int(body, "pin_id")
+        if pin_id is None:
+            self._send_error_json(400, "pin_id must be an integer")
+            return
+        try:
+            result = desk_store.update_pin_label(
+                pin_id, str(body.get("label", "")), config=desk.config, state_dir=desk.state_dir
+            )
+        except desk_store.DeskError as exc:
+            self._send_error_json(400, str(exc))
+            return
+        desk.notify_mutation()
+        self._send_json(200, result)
+
+    def _handle_pin_delete(self) -> None:
+        """POST /api/pin-delete — JSON ``{pin_id}``."""
+
+        from . import desk_store
+
+        desk = self.desk
+        body = self._read_json_body()
+        if body is None:
+            self._send_error_json(400, "Invalid JSON body")
+            return
+        pin_id = self._json_int(body, "pin_id")
+        if pin_id is None:
+            self._send_error_json(400, "pin_id must be an integer")
+            return
+        try:
+            result = desk_store.delete_pin(pin_id, config=desk.config, state_dir=desk.state_dir)
+        except desk_store.DeskError as exc:
+            self._send_error_json(400, str(exc))
+            return
+        desk.notify_mutation()
+        self._send_json(200, result)
+
+    def _handle_arb_request_more(self) -> None:
+        """POST /api/arb-request-more — JSON ``{entry_id, tags, text}`` -> 201."""
+
+        from . import desk_store
+
+        desk = self.desk
+        body = self._read_json_body()
+        if body is None:
+            self._send_error_json(400, "Invalid JSON body")
+            return
+        entry_id = str(body.get("entry_id", "")).strip()
+        if self._arb_entry(entry_id) is None:
+            self._send_error_json(404, "Unknown arbitration entry")
+            return
+        raw_tags = body.get("tags")
+        tags = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+        try:
+            result = desk_store.add_arb_followup(
+                entry_id,
+                tags=tags,
+                text=str(body.get("text", "")),
+                who="human",
+                config=desk.config,
+                state_dir=desk.state_dir,
+            )
+        except desk_store.DeskError as exc:
+            self._send_error_json(400, str(exc))
+            return
+        desk.notify_mutation()
+        self._send_json(201, result)
 
 
 # ---------------------------------------------------------------------------

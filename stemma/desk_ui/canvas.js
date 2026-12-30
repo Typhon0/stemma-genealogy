@@ -2,16 +2,25 @@
 // Loaded on demand via dynamic import("./canvas.js") from views.js so
 // non-arbitration views never pay for it.  Zero unsafe HTML sinks: all DOM
 // via dom.js el() (createElement + textContent), zero inline handlers.
+//
+// Human Review upgrades: server-synced global pinboard (POST /api/pin,
+// survives reload and is visible across devices), precision controls on the
+// red bbox (zoom-to-word, hide/show frame, reset view) and active-source
+// switching (loadSource for gallery examples, back to the main word).
 
 import { el, clear, button, textInput, safeRelativeUrl } from "./dom.js";
 import { t } from "./i18n.js";
+import { uploadPin, updatePinLabel, deletePin } from "./api.js";
 
-const MAX_PINNED = 4;
+const MAX_PINS = 12; // mirrors stemma/desk_store.py MAX_PINS
 const MAX_WORK_DIM = 1600; // longest side of the filtered working copy
 const MIN_SCALE = 0.1;
 const MAX_SCALE = 40;
 const BLIND_KEY = "desk.blindMode"; // preference only — never a secret
 const MASK_TOKEN = "[?????]";
+const BBOX_COLOR = "#a83232";
+const ZOOM_MARGIN = 0.35; // ~35% margin around the bbox when zooming to the word
+const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 // Mirrors stemma/reading_qa.py UNCERTAIN_TOKEN_RE: [?word], [a|b], [illegible].
 const UNCERTAIN_RE = /\[(?:\?[^\]\r\n]+|[^\]\r\n]+\|[^\]\r\n]+|illegible(?::[^\]\r\n]+)?)\]/gi;
 
@@ -59,6 +68,8 @@ function slider(labelText, { min, max, step, value, onInput }) {
 export function mountCanvasStudio(host, entry, ctx) {
   const options = ctx || {};
   const entryId = entry.id || entry.entry_id || "";
+  const mainBbox = entry.bbox && typeof entry.bbox === "object" ? entry.bbox : null;
+  const pins = Array.isArray(options.pins) ? options.pins : [];
   const state = {
     img: null,
     work: null,
@@ -71,7 +82,11 @@ export function mountCanvasStudio(host, entry, ctx) {
     invert: false,
     blind: blindModeStored(),
     revealed: false,
-    pinned: [],
+    activeBbox: mainBbox,
+    showBbox: true,
+    viewingExample: false,
+    exampleLabel: "",
+    pinError: "",
   };
 
   // -- view canvas --------------------------------------------------------
@@ -103,7 +118,7 @@ export function mountCanvasStudio(host, entry, ctx) {
   }
 
   function bboxPixels() {
-    const bbox = entry.bbox;
+    const bbox = state.activeBbox;
     if (!bbox || !state.img) return null;
     const nw = state.img.naturalWidth || 1;
     const nh = state.img.naturalHeight || 1;
@@ -122,6 +137,7 @@ export function mountCanvasStudio(host, entry, ctx) {
   }
 
   function drawBboxBrackets(g) {
+    if (!state.showBbox) return;
     const box = bboxPixels();
     if (!box || !state.work || !state.img) return;
     const sx = state.work.width / (state.img.naturalWidth || 1);
@@ -133,7 +149,7 @@ export function mountCanvasStudio(host, entry, ctx) {
     const bottom = top + box.h * sy;
     const arm = Math.max(4, Math.min((right - left) * 0.3, (bottom - top) * 0.3, 40));
     g.save();
-    g.strokeStyle = "#a83232";
+    g.strokeStyle = BBOX_COLOR;
     g.lineWidth = 2.5 / state.scale;
     g.beginPath();
     // Top-left, top-right, bottom-right, bottom-left corner brackets.
@@ -180,53 +196,101 @@ export function mountCanvasStudio(host, entry, ctx) {
     render();
   }
 
-  // -- image loading: /arb-scan/<id>, then /arb-crop/<id>/<i>, else note ---
+  // -- image loading: main source (/arb-scan/, /arb-crop/) or example source --
   // Fetch-first with a strict raster MIME check: non-raster responses (SVG,
-  // octet-stream, missing files) are skipped cleanly without decode errors,
-  // and the existing /arb-crop/ thumbnails rendered by views.js stay visible.
-  const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
+  // octet-stream, missing files) are skipped cleanly without decode errors.
 
-  async function loadImage() {
+  function mainCandidates() {
     const candidates = [];
     if (entry.image_path) {
-      candidates.push(safeRelativeUrl(`/arb-scan/${encodeURIComponent(entryId)}`));
+      candidates.push({ url: `/arb-scan/${encodeURIComponent(entryId)}`, bbox: mainBbox, label: "", example: false });
     }
     const cropPaths = Array.isArray(entry.crop_paths) ? entry.crop_paths : [];
     cropPaths.forEach((_, index) => {
-      candidates.push(safeRelativeUrl(`/arb-crop/${encodeURIComponent(entryId)}/${index}`));
+      candidates.push({ url: `/arb-crop/${encodeURIComponent(entryId)}/${index}`, bbox: null, label: "", example: false });
     });
-    for (const url of candidates) {
-      if (!url) continue;
-      let blob = null;
-      try {
-        const response = await fetch(url, { credentials: "same-origin" });
-        if (!response.ok) continue;
-        const mime = (response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
-        if (!RASTER_MIMES.has(mime)) continue;
-        blob = await response.blob();
-      } catch {
-        continue;
-      }
+    return candidates;
+  }
+
+  async function fetchRasterImage(url) {
+    const safe = safeRelativeUrl(url);
+    if (!safe) return null;
+    let blob = null;
+    try {
+      const response = await fetch(safe, { credentials: "same-origin" });
+      if (!response.ok) return null;
+      const mime = (response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+      if (!RASTER_MIMES.has(mime)) return null;
+      blob = await response.blob();
+    } catch {
+      return null;
+    }
+    return new Promise((resolve) => {
       const objectUrl = URL.createObjectURL(blob);
       const img = new Image();
       img.onload = () => {
         URL.revokeObjectURL(objectUrl);
-        state.img = img;
-        note.hidden = true;
-        pinButton.disabled = false;
-        applyFilters();
+        resolve(img);
       };
       img.onerror = () => {
         URL.revokeObjectURL(objectUrl);
-        note.hidden = false;
-        pinButton.disabled = true;
-        render();
+        resolve(null);
       };
       img.src = objectUrl;
-      return;
+    });
+  }
+
+  async function loadSource({ url, bbox = null, label = "", example = false }) {
+    const img = await fetchRasterImage(url);
+    if (!img) return false;
+    state.img = img;
+    state.activeBbox = bbox && typeof bbox === "object" ? bbox : null;
+    state.viewingExample = Boolean(example);
+    state.exampleLabel = example ? String(label || "") : "";
+    state.scale = 1;
+    state.offsetX = 0;
+    state.offsetY = 0;
+    note.hidden = true;
+    applyFilters();
+    // Example sources open zoomed on their bbox; the main source keeps the
+    // original full-view behavior (the « Zoom sur le mot » button is manual).
+    if (example && state.activeBbox) zoomToBbox();
+    refreshChrome();
+    return true;
+  }
+
+  async function loadMainSource() {
+    for (const candidate of mainCandidates()) {
+      if (await loadSource(candidate)) return true;
     }
+    state.img = null;
+    state.work = null;
+    state.activeBbox = mainBbox;
+    state.viewingExample = false;
+    state.exampleLabel = "";
     note.hidden = false;
-    pinButton.disabled = true;
+    render();
+    refreshChrome();
+    return false;
+  }
+
+  // Center the active bbox in the viewport with ~35% margin.
+  function zoomToBbox() {
+    const box = bboxPixels();
+    if (!box || !state.work || !state.img) return;
+    const ratio = window.devicePixelRatio || 1;
+    const vw = Math.max(1, viewCanvas.width);
+    const vh = Math.max(1, viewCanvas.height);
+    const sx = state.work.width / (state.img.naturalWidth || 1);
+    const sy = state.work.height / (state.img.naturalHeight || 1);
+    const bw = Math.max(1, box.w * sx);
+    const bh = Math.max(1, box.h * sy);
+    const fit = Math.min((vw * (1 - ZOOM_MARGIN)) / bw, (vh * (1 - ZOOM_MARGIN)) / bh);
+    state.scale = clampScale(fit);
+    const cx = (box.x + box.w / 2) * sx - state.work.width / 2;
+    const cy = (box.y + box.h / 2) * sy - state.work.height / 2;
+    state.offsetX = (-cx * state.scale) / ratio;
+    state.offsetY = (-cy * state.scale) / ratio;
     render();
   }
 
@@ -288,21 +352,7 @@ export function mountCanvasStudio(host, entry, ctx) {
     render();
   }
 
-  // -- toolbar: zoom buttons + tilt slider ---------------------------------
-  const zoomOutBtn = el("button", {
-    class: "btn btn-small",
-    type: "button",
-    "aria-label": t("canvas_zoom_out"),
-    text: "−",
-    onclick: () => zoomBy(1 / 1.25),
-  });
-  const zoomInBtn = el("button", {
-    class: "btn btn-small",
-    type: "button",
-    "aria-label": t("canvas_zoom_in"),
-    text: "+",
-    onclick: () => zoomBy(1.25),
-  });
+  // -- sliders (tilt + readability) ------------------------------------------
   const tilt = slider(t("canvas_tilt"), {
     min: -15,
     max: 15,
@@ -313,9 +363,6 @@ export function mountCanvasStudio(host, entry, ctx) {
       render();
     },
   });
-  const toolbar = el("div", { class: "canvas-toolbar" }, zoomOutBtn, zoomInBtn, tilt.wrap);
-
-  // -- readability controls --------------------------------------------------
   const contrast = slider(t("canvas_contrast"), {
     min: 0.5,
     max: 2,
@@ -341,6 +388,28 @@ export function mountCanvasStudio(host, entry, ctx) {
     state.invert = invertBox.checked;
     applyFilters();
   });
+
+  // -- toolbar: zoom + precision controls on the red bbox ---------------------
+  const zoomOutBtn = el("button", {
+    class: "btn btn-small",
+    type: "button",
+    "aria-label": t("canvas_zoom_out"),
+    text: "−",
+    onclick: () => zoomBy(1 / 1.25),
+  });
+  const zoomInBtn = el("button", {
+    class: "btn btn-small",
+    type: "button",
+    "aria-label": t("canvas_zoom_in"),
+    text: "+",
+    onclick: () => zoomBy(1.25),
+  });
+  const zoomWordBtn = button(t("canvas_zoom_word"), () => zoomToBbox(), { small: true });
+  const bboxToggleBtn = button(t("canvas_hide_bbox"), () => {
+    state.showBbox = !state.showBbox;
+    refreshPrecisionControls();
+    render();
+  }, { small: true });
   const resetBtn = button(t("canvas_reset"), () => {
     state.scale = 1;
     state.offsetX = 0;
@@ -357,15 +426,42 @@ export function mountCanvasStudio(host, entry, ctx) {
     brightness.readout.textContent = "0";
     invertBox.checked = false;
     applyFilters();
-  });
+  }, { small: true });
+  const toolbar = el(
+    "div",
+    { class: "canvas-toolbar" },
+    zoomOutBtn,
+    zoomInBtn,
+    zoomWordBtn,
+    bboxToggleBtn,
+    resetBtn,
+    tilt.wrap,
+  );
+
+  function refreshPrecisionControls() {
+    zoomWordBtn.disabled = !bboxPixels();
+    bboxToggleBtn.textContent = state.showBbox ? t("canvas_hide_bbox") : t("canvas_show_bbox");
+  }
+
   const controls = el(
     "div",
     { class: "canvas-controls" },
     contrast.wrap,
     brightness.wrap,
     el("label", { class: "checkbox-field" }, invertBox, t("canvas_invert")),
-    resetBtn,
   );
+
+  // -- active source bar (example inspection -> back to main word) -------------
+  const sourceLabel = el("span", { class: "queue-card-meta", hidden: true });
+  const backBtn = button(t("canvas_back_to_word"), () => loadMainSource(), { small: true });
+  backBtn.hidden = true;
+  const sourceBar = el("div", { class: "canvas-source-bar" }, sourceLabel, backBtn);
+
+  function refreshSourceBar() {
+    backBtn.hidden = !state.viewingExample;
+    sourceLabel.hidden = !state.viewingExample;
+    sourceLabel.textContent = state.viewingExample ? state.exampleLabel : "";
+  }
 
   // -- blind reading mode ----------------------------------------------------
   const blindCheckbox = el("input", { type: "checkbox", name: "blind_mode" });
@@ -419,55 +515,201 @@ export function mountCanvasStudio(host, entry, ctx) {
     t("canvas_blind_mode"),
   );
 
-  // -- pinned reference snippets ---------------------------------------------
-  const pinNote = el("p", { class: "canvas-note", hidden: true });
-  const pinnedList = el("div", { class: "pinned-list" });
-  const pinButton = button(t("canvas_pin"), () => pinSample());
-  pinButton.disabled = true;
+  // -- global server-synced pinboard -------------------------------------------
+  // Pins arrive via ctx.pins (board snapshot) and refresh on SSE/actions: the
+  // studio re-mounts on board refresh, so pins survive reload and stay visible
+  // across devices (PC and phone).
 
-  function pinSample() {
-    if (!state.work) return;
-    if (state.pinned.length >= MAX_PINNED) {
+  function notifyPinsChanged() {
+    if (typeof options.onPinsChanged === "function") return options.onPinsChanged();
+    return Promise.resolve();
+  }
+
+  const pinNote = el("p", { class: "canvas-note", hidden: true });
+  const pinGrid = el("div", { class: "pin-grid" });
+  const pinButton = button(t("canvas_pin"), () => pinSample());
+  const plancheBtn = button(t("canvas_download_board"), () => downloadPlanche(), { small: true });
+
+  function refreshPinNote() {
+    if (state.pinError) {
+      pinNote.textContent = state.pinError;
+      pinNote.hidden = false;
+      return;
+    }
+    if (pins.length >= MAX_PINS) {
       pinNote.textContent = t("canvas_pin_full");
       pinNote.hidden = false;
       return;
     }
     pinNote.hidden = true;
-    const size = 140;
-    const pin = document.createElement("canvas");
-    pin.width = size;
-    pin.height = size;
-    const pctx = pin.getContext("2d");
-    // Capture the centered slice of what the researcher currently sees.
+  }
+
+  function refreshPinButton() {
+    pinButton.disabled = !state.img || pins.length >= MAX_PINS;
+    plancheBtn.disabled = pins.length === 0;
+    refreshPinNote();
+  }
+
+  function refreshChrome() {
+    refreshSourceBar();
+    refreshPrecisionControls();
+    refreshPinButton();
+  }
+
+  function captureCenteredSquare(size = 480) {
+    // The centered square of what the researcher currently sees (filters
+    // included — the working copy carries them), at any active source.
     const side = Math.max(1, Math.floor(Math.min(viewCanvas.width, viewCanvas.height) * 0.5));
     const sx = Math.floor((viewCanvas.width - side) / 2);
     const sy = Math.floor((viewCanvas.height - side) / 2);
-    pctx.drawImage(viewCanvas, sx, sy, side, side, 0, 0, size, size);
-    const record = { canvas: pin, card: null };
-    const removeBtn = el("button", {
-      class: "btn btn-small pinned-remove",
-      type: "button",
-      "aria-label": t("canvas_pin_remove"),
-      text: "×",
-      onclick: () => removePin(record),
-    });
-    record.card = el("div", { class: "pinned-card" }, pin, removeBtn);
-    state.pinned.push(record);
-    pinnedList.append(record.card);
+    const shot = document.createElement("canvas");
+    shot.width = size;
+    shot.height = size;
+    shot.getContext("2d").drawImage(viewCanvas, sx, sy, side, side, 0, 0, size, size);
+    return shot;
   }
 
-  function removePin(record) {
-    state.pinned = state.pinned.filter((item) => item !== record);
-    if (record.card) record.card.remove();
+  function pinSample() {
+    if (!state.img) return;
+    if (pins.length >= MAX_PINS) {
+      refreshPinNote();
+      return;
+    }
+    state.pinError = "";
+    const shot = captureCenteredSquare();
+    shot.toBlob(async (blob) => {
+      if (!blob) return;
+      try {
+        await uploadPin(blob, { entryId, label: state.viewingExample ? state.exampleLabel : "" });
+        await notifyPinsChanged();
+      } catch (error) {
+        state.pinError = String((error && error.message) || error);
+        refreshPinNote();
+      }
+    }, "image/png");
+  }
+
+  function renderPinGrid() {
+    clear(pinGrid);
+    for (const pin of pins) {
+      const pinId = Number(pin.id);
+      const labelInput = el("input", {
+        class: "pin-label-input",
+        type: "text",
+        value: String(pin.label || ""),
+        maxlength: "60",
+        placeholder: t("canvas_pin_label"),
+        "aria-label": t("canvas_pin_label"),
+      });
+      const saveLabel = async () => {
+        const value = labelInput.value.trim();
+        if (value === String(pin.label || "")) return;
+        try {
+          await updatePinLabel(pinId, value);
+          await notifyPinsChanged();
+        } catch (error) {
+          state.pinError = String((error && error.message) || error);
+          refreshPinNote();
+        }
+      };
+      labelInput.addEventListener("blur", saveLabel);
+      labelInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          labelInput.blur();
+        }
+      });
+      const removeBtn = el("button", {
+        class: "btn btn-small pin-delete",
+        type: "button",
+        "aria-label": t("canvas_pin_remove"),
+        text: "×",
+        onclick: async () => {
+          try {
+            await deletePin(pinId);
+            await notifyPinsChanged();
+          } catch (error) {
+            state.pinError = String((error && error.message) || error);
+            refreshPinNote();
+          }
+        },
+      });
+      pinGrid.append(
+        el(
+          "div",
+          { class: "pin-card" },
+          el("img", {
+            class: "pin-thumb",
+            src: safeRelativeUrl(`/arb-pin/${pinId}`),
+            alt: String(pin.label || `${t("canvas_pin")} ${pinId}`),
+            loading: "lazy",
+          }),
+          pin.entry_id ? el("span", { class: "pin-source-badge", text: String(pin.entry_id) }) : null,
+          labelInput,
+          removeBtn,
+        ),
+      );
+    }
+  }
+
+  async function downloadPlanche() {
+    if (pins.length === 0) return;
+    plancheBtn.disabled = true;
+    try {
+      const images = await Promise.all(pins.map((pin) => fetchRasterImage(`/arb-pin/${Number(pin.id)}`)));
+      const loaded = [];
+      images.forEach((img, index) => {
+        if (img) loaded.push({ img, pin: pins[index] });
+      });
+      if (loaded.length === 0) return;
+      const cell = 240;
+      const labelH = 30;
+      const gap = 12;
+      const cols = Math.min(loaded.length, 4);
+      const rows = Math.ceil(loaded.length / cols);
+      const board = document.createElement("canvas");
+      board.width = gap + cols * (cell + gap);
+      board.height = gap + rows * (cell + labelH + gap);
+      const g = board.getContext("2d");
+      g.fillStyle = "#f6f4ef";
+      g.fillRect(0, 0, board.width, board.height);
+      g.fillStyle = "#2b2620";
+      g.font = "14px sans-serif";
+      loaded.forEach(({ img, pin }, index) => {
+        const col = index % cols;
+        const row = Math.floor(index / cols);
+        const x = gap + col * (cell + gap);
+        const y = gap + row * (cell + labelH + gap);
+        const nw = img.naturalWidth || 1;
+        const nh = img.naturalHeight || 1;
+        const fit = Math.min(cell / nw, cell / nh);
+        const w = nw * fit;
+        const h = nh * fit;
+        g.drawImage(img, x + (cell - w) / 2, y + (cell - h) / 2, w, h);
+        g.fillText(String(pin.label || pin.entry_id || ""), x, y + cell + 20, cell);
+      });
+      const blob = await new Promise((resolve) => board.toBlob(resolve, "image/png"));
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "planche-epingles.png";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      plancheBtn.disabled = pins.length === 0;
+    }
   }
 
   const pinRow = el(
     "div",
     { class: "canvas-pin-row" },
-    pinButton,
+    el("div", { class: "btn-row" }, pinButton, plancheBtn),
     pinNote,
     el("h4", { class: "canvas-pinned-title", text: t("canvas_pinned") }),
-    pinnedList,
+    pinGrid,
   );
 
   // -- sibling word jump -------------------------------------------------------
@@ -507,6 +749,7 @@ export function mountCanvasStudio(host, entry, ctx) {
   host.append(
     el("h3", { text: t("canvas_studio") }),
     viewerWrap,
+    sourceBar,
     toolbar,
     controls,
     blindRow,
@@ -514,8 +757,10 @@ export function mountCanvasStudio(host, entry, ctx) {
     pinRow,
     siblingRow,
   );
+  renderPinGrid();
   applyBlindMode();
-  loadImage();
+  refreshChrome();
+  loadMainSource();
   render();
-  return { render, applyFilters };
+  return { render, applyFilters, loadSource, loadMainSource, zoomToBbox };
 }

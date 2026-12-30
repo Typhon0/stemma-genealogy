@@ -471,13 +471,14 @@ def test_import_unknown_action_and_unknown_item_refused(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_schema_v1_to_v2_migration_preserves_data(tmp_path: Path) -> None:
+def test_schema_v1_to_v3_migration_preserves_data(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     db_path = state_dir / "desk.db"
     conn = sqlite3.connect(str(db_path))
     try:
-        # Rebuild a genuine v1 database: every current table except imported_keys.
+        # Rebuild a genuine v1 database: every current base table except
+        # imported_keys (v2) and the v3 arb_followups/arb_pins tables.
         for statement in desk_store._SCHEMA_STATEMENTS:
             if "imported_keys" in statement:
                 continue
@@ -492,17 +493,21 @@ def test_schema_v1_to_v2_migration_preserves_data(tmp_path: Path) -> None:
     finally:
         conn.close()
 
-    # Reads on the unmigrated v1 DB must not crash on the missing table.
+    # Reads on the unmigrated v1 DB must not crash on the missing tables.
     assert desk_store.has_imported_key("k1", state_dir=state_dir) is False
+    assert desk_store.list_pins(state_dir=state_dir) == []
+    assert desk_store.list_arb_followups(state_dir=state_dir) == []
 
-    # First write migrates v1 -> v2 additively.
+    # First write migrates v1 -> v3 additively.
     desk_store.enqueue_search(site="geneanet", surname="Martin", state_dir=state_dir)
 
     conn = sqlite3.connect(str(db_path))
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "imported_keys" in tables
+        assert "arb_followups" in tables
+        assert "arb_pins" in tables
         legacy = conn.execute("SELECT title, status FROM items WHERE id = 'S001'").fetchone()
         assert legacy == ("Legacy item", "open")
         assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 2
@@ -516,8 +521,8 @@ def test_schema_v1_to_v2_migration_preserves_data(tmp_path: Path) -> None:
     assert desk_store.has_imported_key("k2", state_dir=state_dir) is False
 
 
-def test_schema_version_constant_is_two() -> None:
-    assert desk_store.SCHEMA_VERSION == 2
+def test_schema_version_constant_is_three() -> None:
+    assert desk_store.SCHEMA_VERSION == 3
 
 
 # ---------------------------------------------------------------------------
