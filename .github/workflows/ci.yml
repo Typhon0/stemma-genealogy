@@ -22,3 +22,34 @@ jobs:
         run: uv run pytest
       - name: Lint
         run: uv run ruff check .
+      - name: Verify desk_ui ships in wheel and sdist
+        run: |
+          uv build --out-dir /tmp/stemma-dist
+          uv run python - <<'EOF'
+          import glob, sys, tarfile, zipfile
+          whl = glob.glob("/tmp/stemma-dist/*.whl")[0]
+          sdist = glob.glob("/tmp/stemma-dist/*.tar.gz")[0]
+          expected = {"app.js", "api.js", "dom.js", "i18n.js", "views.js", "style.css", "index.html"}
+          whl_names = {n.split("/")[-1] for n in zipfile.ZipFile(whl).namelist() if "desk_ui/" in n}
+          sdist_names = {n.split("/")[-1] for n in tarfile.open(sdist).getnames() if "desk_ui/" in n}
+          missing_whl = expected - whl_names
+          missing_sdist = expected - sdist_names
+          if missing_whl or missing_sdist:
+              print(f"MISSING in whl: {missing_whl}, in sdist: {missing_sdist}")
+              sys.exit(1)
+          print(f"desk_ui OK: whl={sorted(whl_names)}, sdist={sorted(sdist_names)}")
+          EOF
+
+  test-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install base + e2e dependencies
+        run: uv sync --extra dev --extra e2e
+      - name: Install Chromium for Playwright
+        run: uv run playwright install chromium --with-deps
+      - name: Run end-to-end browser tests
+        run: uv run pytest -m e2e

@@ -402,6 +402,25 @@ def _parser() -> argparse.ArgumentParser:
     desk_clean.add_argument("--older-than", type=int, default=None, dest="older_than")
     desk_clean.add_argument("--no-dry-run", action="store_true", help="Actually delete (default: dry-run)")
     _add_root(desk_clean)
+
+    desk_open = desk_sub.add_parser("open", help="Open the Human Desk in a browser (loopback HTTP/SSE server)")
+    desk_open.add_argument("--port", type=int, default=None, help="Port (default: cfg.desk.port or 8865)")
+    desk_open.add_argument("--no-browser", action="store_true", help="Print the URL without opening a browser")
+    desk_open.add_argument("--background", action="store_true", help="Detach the server and return immediately")
+    _add_root(desk_open)
+
+    desk_stop = desk_sub.add_parser("stop", help="Stop a running Human Desk server")
+    _add_root(desk_stop)
+
+    desk_watch = desk_sub.add_parser("watch", help="Watch desk state for changes (JSON lines out)")
+    desk_watch.add_argument("--once", action="store_true", help="Print one snapshot and exit")
+    desk_watch.add_argument("--interval", type=float, default=1.5, help="Poll interval in seconds (default 1.5)")
+    _add_root(desk_watch)
+
+    desk_demo = desk_sub.add_parser("demo", help="Run the Human Desk with synthetic demo data")
+    desk_demo.add_argument("--port", type=int, default=None)
+    desk_demo.add_argument("--no-browser", action="store_true")
+    _add_root(desk_demo)
     return parser
 
 
@@ -574,6 +593,39 @@ def _registry_entry(args: argparse.Namespace) -> dict[str, Any]:
     if args.verified_empty:
         value["verified_empty"] = True
     return value
+
+
+def _desk_watch(cfg: Any, *, once: bool, interval: float) -> dict[str, Any]:
+    """Poll desk state; print JSON lines whenever event_seq or JSONL stamps advance."""
+
+    import time
+
+    from . import desk_store
+    from .desk_server import _file_stamp
+
+    state_dir = cfg.state_path.resolve()
+
+    def snapshot() -> dict[str, Any]:
+        return {
+            "event_seq": desk_store.latest_event_seq(config=cfg),
+            "hitl": _file_stamp(state_dir / "hitl_pauses.jsonl"),
+            "arb": _file_stamp(state_dir / "arbitration.jsonl"),
+        }
+
+    last = snapshot()
+    print(json.dumps(last, ensure_ascii=False))
+    if once:
+        return last
+    try:
+        while True:
+            time.sleep(max(0.1, interval))
+            current = snapshot()
+            if current != last:
+                last = current
+                print(json.dumps(current, ensure_ascii=False), flush=True)
+    except KeyboardInterrupt:
+        pass
+    return last
 
 
 def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
@@ -1038,6 +1090,28 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
             )
         if args.desk_command == "unpark":
             return desk_store.unpark_item(args.item_id, who=args.who, config=cfg), 0
+        if args.desk_command == "open":
+            from .desk_server import open_desk
+
+            result = open_desk(
+                cfg,
+                port=args.port,
+                background=args.background,
+                open_browser=not args.no_browser,
+            )
+            return result, 0
+        if args.desk_command == "stop":
+            from .desk_server import stop_desk
+
+            stopped = stop_desk(cfg)
+            return {"stopped": stopped}, 0 if stopped else 1
+        if args.desk_command == "watch":
+            return _desk_watch(cfg, once=args.once, interval=args.interval), 0
+        if args.desk_command == "demo":
+            from .desk_demo import run_demo
+
+            summary = run_demo(port=args.port, open_browser=not args.no_browser)
+            return summary, 0
         return (
             desk_store.clean_attachments(
                 older_than_days=args.older_than,

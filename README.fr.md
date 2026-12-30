@@ -65,6 +65,13 @@ Jean Dupont, Marie Martin et Commune-Test.
   verdicts annulables et texte externe signalé sans jamais être bloqué.
   Les verdicts restent réservés à l’humain et ne sont jamais exposés en
   outils MCP.
+- **Interface web du Desk (Lot 2).** `stemma desk open` démarre un serveur
+  HTTP/SSE limité à `127.0.0.1` avec une SPA en modules ES natifs (zéro build,
+  zéro script inline, fr/en, clair/sombre). Des tickets à usage unique sont
+  échangés contre des cookies de session signés HMAC ; le CLI pilote le
+  serveur via des endpoints `/internal/*` protégés par jeton. `stemma desk
+  demo` lance une démo synthétique isolée ; `stemma desk stop` arrête
+  proprement ; `stemma desk watch` diffuse les changements en lignes JSON.
 
 La phase 1 est une transcription littérale. Avant de clore un acte, couvrez
 l’officier, les signatures et la continuation. Les lectures concurrentes sont

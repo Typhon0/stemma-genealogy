@@ -29,6 +29,13 @@ Most genealogy scripts scrape first and ask questions later. Stemma inverts that
   outreach, decisions and word-crop arbitrations to a human with honest links,
   positive controls, undoable verdicts and untrusted-text flagging — verdicts stay
   human-only and are never exposed as MCP tools.
+- **Human Desk web UI (Lot 2).** `stemma desk open` starts a loopback-only
+  (`127.0.0.1`) HTTP/SSE server with a native ES-module SPA (zero build step,
+  zero inline script, fr/en, light/dark). One-time tickets exchange for
+  HMAC-signed session cookies; the CLI controls the server through token-guarded
+  `/internal/*` endpoints. `stemma desk demo` spins up an isolated synthetic
+  demo; `stemma desk stop` shuts down cleanly; `stemma desk watch` streams
+  change events as JSON lines.
 - **Synthetic-safe by design.** The repo, tests, and templates use only fictional
   identities (`Jean Dupont`, `Marie Martin`, `Commune-Test`, `example.test`).
 
@@ -37,7 +44,7 @@ Most genealogy scripts scrape first and ask questions later. Stemma inverts that
 | | |
 | --- | --- |
 | **Core package** | `stemma` — strict GEDCOM 5.5.1, index validation, state ledger |
-| **Optional extras** | `mcp` (FastMCP server), `vision` (image + HTTP backends), `all`, `dev` |
+| **Optional extras** | `mcp` (FastMCP server), `vision` (image + HTTP backends), `e2e` (Playwright browser tests), `all`, `dev` |
 | **Entrypoints** | `stemma` (CLI) · `stemma-mcp` (stdio MCP server) |
 | **License** | MIT — see [LICENSE](LICENSE) |
 | **Privacy stance** | Synthetic fixtures only; living-persons warnings; no private data in repo |
@@ -217,7 +224,7 @@ Annotations are read directly from `stemma/server.py`.
 | `text-check` | Audit external text for invisible/bidi/encoded chars |
 | `gedcom-redact` | Redact living people from a GEDCOM export |
 | `living` | Living-person privacy guards (`from-tree`/`scan`/`allow`) |
-| `desk` | Human desk queue (`ask`/`decide`/`build`/`sites`/`inbox`/`list`/`take`/`reply`/`close`/`park`/`unpark`/`clean`) |
+| `desk` | Human desk queue (`ask`/`decide`/`build`/`sites`/`inbox`/`list`/`take`/`reply`/`close`/`park`/`unpark`/`clean`) + Lot 2 server (`open`/`stop`/`watch`/`demo`) |
 
 ## Configuration (`stemma.yaml` & environment variables)
 

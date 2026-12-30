@@ -1052,6 +1052,85 @@ def add_attachment(
         return dict(created)
 
 
+def register_streamed_attachment(
+    item_id: str,
+    orig_name: str,
+    temp_path: str | Path,
+    *,
+    sha256_hex: str,
+    size: int,
+    max_bytes: int | None = None,
+    config: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Register an attachment from an already-streamed temp file.
+
+    The HTTP layer streams the request body to *temp_path* (inside
+    ``desk-files/``) while computing SHA-256 incrementally, then calls this
+    helper.  MIME is sniffed from the first 4096 bytes only — the full file
+    is never loaded into RAM.  On success the temp file is atomically moved
+    to its final ``<id>-<name>`` name and the DB row is inserted inside one
+    ``BEGIN IMMEDIATE`` transaction; on failure the temp file is left in
+    place for the caller to remove.  Dedupe by ``(item_id, sha256)`` matches
+    :func:`add_attachment`.
+    """
+
+    if max_bytes is None:
+        max_bytes = int(_desk_setting(config, "max_upload_mb", DEFAULT_MAX_UPLOAD_MB)) * 1024 * 1024
+    if max_bytes <= 0:
+        raise DeskError(f"max_bytes must be positive, got {max_bytes}")
+    if size <= 0:
+        raise DeskError("empty attachments are refused")
+    if size > max_bytes:
+        raise DeskError(f"Upload exceeds the {max_bytes} byte limit ({size} bytes)")
+    temp = Path(temp_path)
+    if not temp.is_file() or temp.is_symlink():
+        raise DeskError(f"Streamed temp file is missing or a symlink: {temp}")
+    # Magic-byte MIME from the header slice only (never the full file).
+    with temp.open("rb") as handle:
+        head = handle.read(4096)
+    mime = detect_mime_magic(head)
+    if mime == "application/octet-stream":
+        if size <= 65536:
+            try:
+                temp.read_bytes().decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DeskError("Unrecognized binary file type: magic bytes match nothing known") from exc
+            mime = "text/plain"
+        else:
+            raise DeskError("Unrecognized binary file type: magic bytes match nothing known")
+    digest = str(sha256_hex or "").strip().lower()
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise DeskError("sha256_hex must be a lowercase 64-char hex digest")
+    origin_name = Path(str(orig_name or "file")).name
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", origin_name).strip(".-")[:80] or "file"
+    with _writing(config, state_dir) as conn:
+        row = _require_item(conn, item_id)
+        existing = conn.execute(
+            "SELECT * FROM attachments WHERE item_id = ? AND sha256 = ?", (row["id"], digest)
+        ).fetchone()
+        if existing is not None:
+            attachment = dict(existing)
+            attachment["deduplicated"] = True
+            return attachment
+        attachment_id = _next_id(conn, "attachment")
+        stored_name = f"{attachment_id}-{safe_name}"
+        files_dir = _files_dir(config, state_dir)
+        if files_dir.is_symlink():
+            raise DeskError(f"Refusing a symlinked attachments directory: {files_dir}")
+        files_dir.mkdir(parents=True, exist_ok=True)
+        destination = files_dir / stored_name
+        os.replace(temp, destination)
+        conn.execute(
+            "INSERT INTO attachments (id, item_id, stored_name, orig_name, sha256, mime, size, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (attachment_id, row["id"], stored_name, str(orig_name or "file"), digest, mime, size, now_iso()),
+        )
+        _log_event(conn, "attachment_add", row["id"])
+        created = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+        return dict(created)
+
+
 def list_attachments(
     item_id: str,
     *,
@@ -1478,6 +1557,7 @@ __all__ = [
     "list_items",
     "mark_sent",
     "park_item",
+    "register_streamed_attachment",
     "reply_item",
     "take_item",
     "undo_item",

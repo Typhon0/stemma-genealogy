@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Stemma Desk</title>
+<link rel="stylesheet" href="/assets/style.css">
+<script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main" data-i18n="skip">Aller au contenu</a>
+<div id="stale-banner" class="stale-banner" hidden role="alert"></div>
+<header class="topbar">
+  <h1 class="brand">Stemma Desk</h1>
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button role="tab" id="tab-decisions" data-tab="decisions" aria-selected="true"></button>
+    <button role="tab" id="tab-searches" data-tab="searches" aria-selected="false"></button>
+    <button role="tab" id="tab-activity" data-tab="activity" aria-selected="false"></button>
+  </nav>
+  <div class="topbar-actions">
+    <button id="btn-theme" class="icon-button" type="button" aria-label="Theme"></button>
+    <button id="btn-lang" class="icon-button" type="button" aria-label="Language"></button>
+  </div>
+</header>
+<main id="main" class="layout">
+  <section id="pane-queue" class="pane pane-queue" aria-label="Queue">
+    <div id="filter-chips" class="filter-chips" role="group" aria-label="Filters"></div>
+    <div id="queue-list" class="queue-list"></div>
+  </section>
+  <section id="pane-workbench" class="pane pane-workbench" aria-label="Workbench">
+    <div id="workbench" class="workbench"></div>
+  </section>
+</main>
+<div id="toast-region" class="toast-region" aria-live="polite"></div>
+<div id="modal-backdrop" class="modal-backdrop" hidden>
+  <div id="modal" class="modal" role="dialog" aria-modal="true"></div>
+</div>
+</body>
+</html>

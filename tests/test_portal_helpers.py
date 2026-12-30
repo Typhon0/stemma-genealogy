@@ -504,7 +504,8 @@ def test_apply_phase2_without_stale_notes_reports_no_warnings(config) -> None:
 
 def test_live_marker_is_registered_and_excluded_by_default(pytestconfig) -> None:
     addopts = pytestconfig.getini("addopts")
-    assert "not live" in addopts
+    addopts_str = " ".join(addopts) if isinstance(addopts, list) else str(addopts)
+    assert "not live" in addopts_str
     markers = pytestconfig.getini("markers")
     assert any("live" in str(marker) for marker in markers)
 
