@@ -23,7 +23,7 @@ the code on disk.
 Stemma has exactly **two** trust boundaries; everything else is defense in depth.
 
 1. **MCP read-only contract (sandboxed clients).** The FastMCP stdio server exposes a
-   fixed set of 15 tools annotated with `ToolAnnotations`. Privileged selectors
+   fixed set of 18 tools annotated with `ToolAnnotations`. Privileged selectors
    (engine, crop, budget, phase, effort, tombstones path) are **not** tool parameters —
    they are fixed server-side via environment variables and `stemma.yaml`, so a
    connected client cannot escalate its own privileges. Paths are confined by
@@ -44,8 +44,8 @@ Stemma has exactly **two** trust boundaries; everything else is defense in depth
 | Module | Responsibility |
 | --- | --- |
 | `__init__.py` | `__version__ = "0.2.0"` |
-| `cli.py` | argparse CLI, 25 subcommands, deliberately lazy optional imports |
-| `server.py` | FastMCP stdio server, 15 tools, `ToolAnnotations`, `_assert_symlink_safe` |
+| `cli.py` | argparse CLI, 26 subcommands, deliberately lazy optional imports |
+| `server.py` | FastMCP stdio server, 18 tools, `ToolAnnotations`, `_assert_symlink_safe` |
 | `config.py` | `StemmaConfig`, `RepoGuard`, `RepoGuardError`, `ConfigError`, `DEFAULT_PATHS`, `USER_AGENT`, env/dotenv loading |
 | `gedcom_model.py` | Strict GEDCOM 5.5.1 parser; `check`/`audit`, `biological_audit`, `event_evidence`, `possibly_living`, Tarjan SCC + implex, `semantic_diff`, `lint_stale`, `stats`, `query` |
 | `dates.py` | GEDCOM date parsing, Republican `convert_republican_date`/`detect_republican_date`, ambiguous-numeric + `BET`/`FROM` range handling |
@@ -57,11 +57,12 @@ Stemma has exactly **two** trust boundaries; everything else is defense in depth
 | `source_integrity.py` | `SourceLocator`, magic-byte/MIME validation, no-clobber writes, `O_NOFOLLOW`, PNG/JPEG truncation, independence groups, `sha256_file` |
 | `state_io.py` | `file_lock`, `atomic_write_json`, `atomic_write_text`, `append_jsonl`, `read_jsonl`, `locked_jsonl_transaction`, `now_iso` |
 | `hitl.py` | `HitlPauseError`, `record_pause`, `resolve_pause`, active-pause reconstruction |
-| `arbitration.py` | Append-only `Vxx-Cxx` reading arbitration (`add`/`list`/`resolve`) |
+| `arbitration.py` | Append-only `Vxx-Cxx` arbitration (`add`/`list`/`resolve`); Lot 1 `word_crop` kind: validated bbox, image SHA-256 pinning, IIIF `pct:` regions via `connectors.iiif.build_word_annotation`, uncertainty-markup `line_text`, lazy Pillow crops, `image_changed` resolve guard |
+| `desk_store.py` | Human desk queue: pure-stdlib SQLite WAL store (`state/desk.db`, `user_version=1`, `BEGIN IMMEDIATE` writes, prefixed IDs `S/O/D/L###`); items, messages, attachments, events; undoable verdicts; read bridges aggregating live JSONL logs |
 | `registry.py` | Purged-register registry (`query_registry`, `add_registry_entry`); `verified_empty` guarded by `require_positive_control` with verifiable `positive_control` (`query`/`matched`/`evidence_ref`) |
 | `sas.py` | `purge_staging` — staging-only, recoverable purge |
 | `archive_policy.py` | Curated host policy (`allow`/`human_only`/`locked`) from `data/archives_policy.json` plus `connectors.policy_overrides`; reads `state/hitl_pauses.jsonl` read-only |
-| `search_links.py` | Pre-filled human search links accompanying HITL pauses (pure stdlib, zero network) |
+| `search_links.py` | Pre-filled human search links + Lot 1 archive registry: 20 declarative sites (11 original + 9 FR/BE/international, honest `kind: manual`), `connectors.custom_search_sites`, `validate_https_url`, `list_sites`, `build_query` with honest `in_link`/`left_out` (pure stdlib, zero network) |
 | `reading_qa.py` | Reading QA: register order checks, protected-token diffs (`diff_protected_tokens`), blind-reader paleography benchmarks |
 | `claims.py` | Event-sourced claims in `state/claims.jsonl`; `project_claims` reconstructs state from the append-only log; exact multi-segment quote verification against confined transcripts; persistent `refuted` |
 | `identity.py` | Archive-tuned, transparent identity resolution scoring (`score_identity`, `rank_candidates`) |
@@ -100,6 +101,9 @@ All workflow state is written under `state/` (configurable via `paths.state`).
 | `src_tombstones.jsonl` | `index_check.py` / `cli.py` / `server.py` / `phase2.py` | Append-only source-ID tombstones |
 | `hitl_pauses.jsonl` | `hitl.py` | Append-only HITL pause + resolution log |
 | `arbitration.jsonl` | `arbitration.py` | Append-only `Vxx-Cxx` arbitration entries |
+| `arbitration-crops/` | `arbitration.py` | Lazy Pillow word + line-strip crops for `word_crop` entries |
+| `desk.db` (+`-wal`/`-shm`) | `desk_store.py` | SQLite WAL human-desk queue (items, messages, attachments, events; `user_version=1`) |
+| `desk-files/` | `desk_store.py` | Sanitized attachment files, SHA-256 deduplicated, manually cleaned |
 | `purged_registers.jsonl` | `registry.py` | Append-only purged-register registry |
 | `download_ledger.jsonl` | `connectors/_portal.py` | Append-only source-download ledger |
 | `vision_budget.json` | `vision_budget.py` | Budget snapshot (ceilings, counters) |
@@ -186,4 +190,4 @@ returned alongside the counts.
 
 CI (`.github/workflows/ci.yml`) runs Python 3.11–3.13 with `uv sync --extra dev` only —
 no `mcp`/`vision` extras — so the core is proven to import and test standalone
-(505 offline tests).
+(557 offline tests).

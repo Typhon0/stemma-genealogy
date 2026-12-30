@@ -29,7 +29,7 @@ packages = ["stemma"]
 "template" = "stemma/_template"
 
 [tool.hatch.build.targets.sdist]
-include = ["/stemma", "/template", "/tests", "/README.md", "/README.fr.md", "/LICENSE", "/pyproject.toml"]
+include = ["/stemma", "/template", "/tests", "/README.md", "/README.fr.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md", "/pyproject.toml"]
 
 [tool.ruff]
 target-version = "py311"

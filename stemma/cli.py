@@ -308,6 +308,100 @@ def _parser() -> argparse.ArgumentParser:
     living_allow.add_argument("--masked-match", required=True)
     living_allow.add_argument("--reason", required=True)
     _add_root(living_allow)
+
+    desk = subcommands.add_parser("desk", help="Human desk: unified queue for human/agent handoff")
+    desk_sub = desk.add_subparsers(dest="desk_command", required=True)
+
+    desk_ask = desk_sub.add_parser("ask", help="Enqueue a human search or outreach (letter/visit)")
+    desk_ask.add_argument("--site", required=True)
+    desk_ask.add_argument("--task", choices=("search", "letter", "visit"), default="search")
+    desk_ask.add_argument("--surname", default="")
+    desk_ask.add_argument("--given", default="")
+    desk_ask.add_argument("--year-from", type=int, default=None)
+    desk_ask.add_argument("--year-to", type=int, default=None)
+    desk_ask.add_argument("--place", default="")
+    desk_ask.add_argument("--words", default="")
+    desk_ask.add_argument("--title", default="")
+    desk_ask.add_argument("--why", default="")
+    desk_ask.add_argument("--more", default="")
+    desk_ask.add_argument("--branch", default="")
+    desk_ask.add_argument("--priority", type=int, choices=(1, 2, 3), default=2)
+    desk_ask.add_argument("--human-because", default="")
+    desk_ask.add_argument("--again", action="store_true", help="Enqueue even when an identical item exists")
+    desk_ask.add_argument("--who", default="agent")
+    _add_root(desk_ask)
+
+    desk_decide = desk_sub.add_parser("decide", help="Enqueue a human decision with 2..8 options")
+    desk_decide.add_argument("--title", required=True)
+    desk_decide.add_argument("--option", action="append", required=True, help="Label|Detail (repeatable, 2..8)")
+    desk_decide.add_argument("--why", default="")
+    desk_decide.add_argument("--more", default="")
+    desk_decide.add_argument("--branch", default="")
+    desk_decide.add_argument("--priority", type=int, choices=(1, 2, 3), default=2)
+    desk_decide.add_argument("--no-other", action="store_true", help="Forbid the 'other' choice")
+    desk_decide.add_argument("--who", default="agent")
+    _add_root(desk_decide)
+
+    desk_build = desk_sub.add_parser("build", help="Build one validated search query (no enqueue)")
+    desk_build.add_argument("--site", required=True)
+    desk_build.add_argument("--surname", default="")
+    desk_build.add_argument("--given", default="")
+    desk_build.add_argument("--year-from", type=int, default=None)
+    desk_build.add_argument("--year-to", type=int, default=None)
+    desk_build.add_argument("--place", default="")
+    desk_build.add_argument("--words", default="")
+    _add_root(desk_build)
+
+    desk_sites = desk_sub.add_parser("sites", help="List built-in + custom search sites")
+    _add_root(desk_sites)
+
+    desk_inbox = desk_sub.add_parser("inbox", help="Human inbox views over desk.db + live JSONL logs")
+    desk_inbox.add_argument("--view", choices=("summary", "inbox", "open", "handoff"), default="inbox")
+    desk_inbox.add_argument("--who", default="")
+    desk_inbox.add_argument("--since", default=None, help="ISO timestamp filter for resolved entries")
+    _add_root(desk_inbox)
+
+    desk_list = desk_sub.add_parser("list", help="List desk items")
+    desk_list.add_argument("--status", choices=("open", "answered", "parked", "closed"), default=None)
+    desk_list.add_argument("--kind", choices=("search", "outreach", "decision", "lead"), default=None)
+    desk_list.add_argument("--branch", default=None)
+    desk_list.add_argument("--limit", type=int, default=100)
+    _add_root(desk_list)
+
+    desk_take = desk_sub.add_parser("take", help="Claim an item for a human")
+    desk_take.add_argument("item_id")
+    desk_take.add_argument("--who", default="human")
+    _add_root(desk_take)
+
+    desk_reply = desk_sub.add_parser("reply", help="Append a human reply; --ask reopens the item")
+    desk_reply.add_argument("item_id")
+    desk_reply.add_argument("text")
+    desk_reply.add_argument("--ask", action="store_true", help="Reopen the item (ask again)")
+    desk_reply.add_argument("--who", default="human")
+    _add_root(desk_reply)
+
+    desk_close = desk_sub.add_parser("close", help="Close an item with a mandatory note")
+    desk_close.add_argument("item_id")
+    desk_close.add_argument("text")
+    desk_close.add_argument("--who", default="human")
+    _add_root(desk_close)
+
+    desk_park = desk_sub.add_parser("park", help="Park an item")
+    desk_park.add_argument("item_id")
+    desk_park.add_argument("--reason", default="")
+    desk_park.add_argument("--until", default=None, help="ISO timestamp")
+    desk_park.add_argument("--who", default="human")
+    _add_root(desk_park)
+
+    desk_unpark = desk_sub.add_parser("unpark", help="Return a parked item to the open queue")
+    desk_unpark.add_argument("item_id")
+    desk_unpark.add_argument("--who", default="human")
+    _add_root(desk_unpark)
+
+    desk_clean = desk_sub.add_parser("clean", help="Manually clean attachment files (dry-run by default)")
+    desk_clean.add_argument("--older-than", type=int, default=None, dest="older_than")
+    desk_clean.add_argument("--no-dry-run", action="store_true", help="Actually delete (default: dry-run)")
+    _add_root(desk_clean)
     return parser
 
 
@@ -362,6 +456,16 @@ def _parse_box(value: str) -> list[float]:
     if len(parts) != 4:
         raise ValueError("--box must be four comma-separated numbers: x,y,w,h")
     return parts
+
+
+def _parse_desk_option(value: str) -> dict[str, str]:
+    """Parse one ``Label|Detail`` decision option."""
+
+    label, separator, detail = str(value).partition("|")
+    label = label.strip()
+    if not label:
+        raise ValueError("--option requires a non-empty label (Label|Detail)")
+    return {"label": label, "detail": detail.strip() if separator else ""}
 
 
 def _default_scan_paths(cfg: Any) -> list[str]:
@@ -843,6 +947,105 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
             ),
             0,
         )
+    if command == "desk":
+        from . import desk_store
+
+        cfg = _config(args)
+        if args.desk_command == "ask":
+            return (
+                desk_store.enqueue_search(
+                    site=args.site,
+                    task=args.task,
+                    surname=args.surname,
+                    given=args.given,
+                    year_from=args.year_from,
+                    year_to=args.year_to,
+                    place=args.place,
+                    words=args.words,
+                    title=args.title,
+                    why=args.why,
+                    more=args.more,
+                    branch=args.branch,
+                    priority=args.priority,
+                    human_because=args.human_because,
+                    again=args.again,
+                    who=args.who,
+                    config=cfg,
+                ),
+                0,
+            )
+        if args.desk_command == "decide":
+            return (
+                desk_store.enqueue_decision(
+                    title=args.title,
+                    options=[_parse_desk_option(value) for value in args.option],
+                    allow_other=not args.no_other,
+                    why=args.why,
+                    more=args.more,
+                    branch=args.branch,
+                    priority=args.priority,
+                    who=args.who,
+                    config=cfg,
+                ),
+                0,
+            )
+        if args.desk_command == "build":
+            from .search_links import build_query
+
+            facts = {
+                "surname": args.surname,
+                "given": args.given,
+                "year_from": args.year_from,
+                "year_to": args.year_to,
+                "place": args.place,
+                "words": args.words,
+            }
+            provided = {key: value for key, value in facts.items() if value not in (None, "")}
+            return build_query(args.site, provided, config=cfg), 0
+        if args.desk_command == "sites":
+            from .search_links import list_sites
+
+            return list_sites(config=cfg), 0
+        if args.desk_command == "inbox":
+            view = desk_store.get_inbox_view(args.view, who=args.who, since=args.since, config=cfg)
+            if args.view == "handoff":
+                return view["text"], 0
+            return view, 0
+        if args.desk_command == "list":
+            return (
+                desk_store.list_items(
+                    status=args.status,
+                    kind=args.kind,
+                    branch=args.branch,
+                    limit=args.limit,
+                    config=cfg,
+                ),
+                0,
+            )
+        if args.desk_command == "take":
+            return desk_store.take_item(args.item_id, args.who, config=cfg), 0
+        if args.desk_command == "reply":
+            return (
+                desk_store.reply_item(args.item_id, args.text, args.who, role="human", ask_again=args.ask, config=cfg),
+                0,
+            )
+        if args.desk_command == "close":
+            return desk_store.close_item(args.item_id, args.text, args.who, config=cfg), 0
+        if args.desk_command == "park":
+            return (
+                desk_store.park_item(args.item_id, reason=args.reason, until=args.until, who=args.who, config=cfg),
+                0,
+            )
+        if args.desk_command == "unpark":
+            return desk_store.unpark_item(args.item_id, who=args.who, config=cfg), 0
+        return (
+            desk_store.clean_attachments(
+                older_than_days=args.older_than,
+                dry_run=not args.no_dry_run,
+                config=cfg,
+            ),
+            0,
+        )
     raise ValueError(f"Unknown command: {command}")
 
 
@@ -868,6 +1071,8 @@ def main(argv: list[str] | None = None) -> int:
 def command_output_is_text(args: argparse.Namespace) -> bool:
     if args.command == "date":
         return True
+    if args.command == "desk" and getattr(args, "desk_command", None) == "inbox":
+        return getattr(args, "view", None) == "handoff"
     return args.command == "text-check" and not getattr(args, "json", False)
 
 

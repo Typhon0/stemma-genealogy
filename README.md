@@ -8,7 +8,7 @@ in the loop at every promotion step.
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`1 core dependency (pyyaml)` · `505 offline tests` · `FastMCP stdio`
+`1 core dependency (pyyaml)` · `557 offline tests` · `FastMCP stdio`
 
 [Français](README.fr.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
 
@@ -25,6 +25,10 @@ Most genealogy scripts scrape first and ask questions later. Stemma inverts that
   sidecar; budgets are two-phase `reserve`/`finalize` and never auto-refund.
 - **Zero anti-bot bypass.** Portal challenges raise a `HitlPauseError` and wait for a
   human; the connector never clicks, solves, or circumvents.
+- **Human desk queue (Lot 1).** `stemma desk` + `state/desk.db` (SQLite WAL) hand searches,
+  outreach, decisions and word-crop arbitrations to a human with honest links,
+  positive controls, undoable verdicts and untrusted-text flagging — verdicts stay
+  human-only and are never exposed as MCP tools.
 - **Synthetic-safe by design.** The repo, tests, and templates use only fictional
   identities (`Jean Dupont`, `Marie Martin`, `Commune-Test`, `example.test`).
 
@@ -63,7 +67,7 @@ stemma index-check
 
 ```bash
 # Verify the framework itself
-uv run pytest        # 505 offline tests
+uv run pytest        # 557 offline tests
 uv run ruff check .
 ```
 
@@ -159,7 +163,7 @@ STEMMA_REPO_ROOT = "/path/to/your/stemma-repo"
 
 ## Tool & CLI Reference
 
-### MCP tools (15)
+### MCP tools (18)
 
 Annotations are read directly from `stemma/server.py`.
 
@@ -176,12 +180,15 @@ Annotations are read directly from `stemma/server.py`.
 | `archive_policy` | Classify a portal host against the archive policy | true | false | true | false |
 | `claims_summary` | Event-sourced claims summary | true | false | true | false |
 | `search_links` | Pre-filled human search links (no network) | true | false | true | false |
+| `desk_enqueue` | Enqueue desk work: search/outreach/decision/word_crop | false | false | false | false |
+| `desk_inbox` | Read the human desk inbox (4 views) | true | false | true | false |
+| `desk_update` | Take / reply / close a desk item (never a verdict) | false | false | false | false |
 | `enhance_crop` | Create a verified act crop | false | false | false | false |
 | `registry_log` | Query / append registry entry | false | false | false | false |
 | `vision_screen` | Navigation-only page screen | false | false | false | true |
 | `vision_transcribe` | Transcribe a verified crop | false | false | false | true |
 
-### CLI commands (25)
+### CLI commands (26)
 
 | Command | Purpose |
 | --- | --- |
@@ -210,6 +217,7 @@ Annotations are read directly from `stemma/server.py`.
 | `text-check` | Audit external text for invisible/bidi/encoded chars |
 | `gedcom-redact` | Redact living people from a GEDCOM export |
 | `living` | Living-person privacy guards (`from-tree`/`scan`/`allow`) |
+| `desk` | Human desk queue (`ask`/`decide`/`build`/`sites`/`inbox`/`list`/`take`/`reply`/`close`/`park`/`unpark`/`clean`) |
 
 ## Configuration (`stemma.yaml` & environment variables)
 
@@ -271,8 +279,8 @@ reference.
 ```
 stemma/
 ├── stemma/              # Core package
-│   ├── cli.py           # argparse CLI (25 subcommands)
-│   ├── server.py        # FastMCP stdio server (15 tools)
+│   ├── cli.py           # argparse CLI (26 subcommands)
+│   ├── server.py        # FastMCP stdio server (18 tools)
 │   ├── config.py        # StemmaConfig, RepoGuard, env/dotenv
 │   ├── gedcom_model.py  # Strict GEDCOM 5.5.1 parser + audits
 │   ├── dates.py         # Republican calendar, date parsing
@@ -284,11 +292,12 @@ stemma/
 │   ├── source_integrity.py # Magic-byte/MIME, no-clobber writes
 │   ├── state_io.py      # file_lock, atomic_write_json, append_jsonl
 │   ├── hitl.py          # Human-in-the-loop pauses
-│   ├── arbitration.py   # Append-only Vxx-Cxx arbitration
+│   ├── arbitration.py   # Append-only Vxx-Cxx arbitration (reading + word_crop)
+│   ├── desk_store.py    # Human desk queue: SQLite WAL store (state/desk.db)
 │   ├── registry.py      # Purged-register registry + positive control
 │   ├── sas.py           # Staging-only recoverable purge
 │   ├── archive_policy.py # Curated host policy (allow/human_only/locked)
-│   ├── search_links.py  # Pre-filled human search links (no network)
+│   ├── search_links.py  # Human search links + archive registry (20 sites, no network)
 │   ├── reading_qa.py    # Reading QA: order, diffs, benchmarks
 │   ├── claims.py        # Event-sourced claims, quote verification
 │   ├── identity.py      # Archive-tuned identity scoring
@@ -298,7 +307,7 @@ stemma/
 │   └── connectors/      # _http, _portal, _sanitize, iiif, ad02, ad60,
 │                        # agatha, matchid, refusals, throttle, cdp
 │       └── _cdp/        # cdp.mjs (zero-npm Node bridge)
-├── tests/               # 505 offline tests
+├── tests/               # 557 offline tests
 ├── evals/               # 13 synthetic scenarios
 ├── template/            # stemma init scaffold (synthetic fixtures)
 ├── skills/              # Research-workflow skill (EN/FR)
@@ -324,7 +333,7 @@ full policy. In short:
 ## Development
 
 ```bash
-uv run pytest                         # full offline suite (505 tests)
+uv run pytest                         # full offline suite (557 tests)
 uv run ruff check .                   # lint
 # Core-only import check (no optional extras):
 uv sync && uv run python -c "import stemma"

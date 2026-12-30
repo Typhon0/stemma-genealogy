@@ -236,7 +236,179 @@ def search_links(
         year_to=year_to,
         place=place,
         sites=sites,
+        config=_config(),
     )
+
+
+def desk_enqueue(
+    kind: str,
+    title: str = "",
+    site: str = "",
+    task: str = "search",
+    surname: str = "",
+    given: str = "",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    place: str = "",
+    words: str = "",
+    why: str = "",
+    more: str = "",
+    branch: str = "",
+    priority: int = 2,
+    human_because: str = "",
+    again: bool = False,
+    options: list[Any] | None = None,
+    allow_other: bool = True,
+    entry_id: str | None = None,
+    field: str | None = None,
+    question: str | None = None,
+    readings: list[Any] | None = None,
+    image_path: str | None = None,
+    bbox: list[float] | None = None,
+    iiif_service_url: str | None = None,
+    line_text: str | None = None,
+    gedcom_consequence: str = "",
+    who: str = "agent",
+) -> dict[str, Any]:
+    """Enqueue human-desk work: search, outreach, decision, or word_crop arbitration.
+
+    Non-verdict tool: it never answers, chooses, sends, or resolves anything.
+    ``kind="lead"`` is refused (human-only CLI).  Word-crop image paths are
+    confined to staging/, sources/ and crops/ with every symlink component
+    refused before resolution.
+    """
+
+    from . import arbitration, desk_store
+
+    cfg = _config()
+    kind_value = str(kind or "").strip()
+    if kind_value == "lead":
+        return _structured_error(
+            "kind 'lead' is human-only",
+            "lead_refused",
+            "Record human leads with the stemma desk CLI, never via MCP",
+        )
+    if kind_value not in ("search", "outreach", "decision", "word_crop"):
+        return _structured_error(
+            f"kind must be one of ('search', 'outreach', 'decision', 'word_crop'), got {kind!r}",
+            "invalid_kind",
+            "Use kind search, outreach, decision or word_crop",
+        )
+    if kind_value == "word_crop":
+        if not entry_id or not field or not question or not readings:
+            return _structured_error(
+                "word_crop requires entry_id, field, question and readings",
+                "invalid_word_crop",
+                "Provide entry_id (V01-C01 style), field, question and competing readings",
+            )
+        safe_image = str(_assert_symlink_safe(image_path, _image_roots(cfg))) if image_path else None
+        try:
+            return arbitration.add_entry(
+                entry_id,
+                field,
+                question,
+                readings,
+                kind="word_crop",
+                bbox=bbox,
+                image_path=safe_image,
+                iiif_service_url=iiif_service_url,
+                line_text=line_text,
+                gedcom_consequence=gedcom_consequence,
+                config=cfg,
+            )
+        except (arbitration.ArbitrationError, ValueError) as exc:
+            return _structured_error(
+                str(exc), "arbitration_error", "Check the entry id, bbox, image and line_text markup"
+            )
+    if kind_value == "decision":
+        if not options:
+            return _structured_error(
+                "decision requires options (2..8 labels or {label, detail} mappings)",
+                "invalid_options",
+                "Provide 2..8 options for the human to choose from",
+            )
+        try:
+            return desk_store.enqueue_decision(
+                title=title,
+                options=options,
+                allow_other=allow_other,
+                why=why,
+                more=more,
+                branch=branch,
+                priority=priority,
+                who=who,
+                config=cfg,
+            )
+        except desk_store.DeskError as exc:
+            return _structured_error(str(exc), "desk_error", "Check the title and the 2..8 options")
+    if kind_value == "outreach" and str(task or "").strip() not in ("letter", "visit"):
+        return _structured_error(
+            f"outreach requires task='letter' or task='visit', got {task!r}",
+            "invalid_task",
+            "Use task letter or visit for outreach items",
+        )
+    try:
+        return desk_store.enqueue_search(
+            site=site,
+            task=str(task or "search").strip() if kind_value == "outreach" else "search",
+            surname=surname,
+            given=given,
+            year_from=year_from,
+            year_to=year_to,
+            place=place,
+            words=words,
+            title=title,
+            why=why,
+            more=more,
+            branch=branch,
+            priority=priority,
+            human_because=human_because,
+            again=again,
+            who=who,
+            config=cfg,
+        )
+    except desk_store.DeskError as exc:
+        return _structured_error(str(exc), "desk_error", "Check the site key, search facts and human_because")
+
+
+def desk_inbox(view: str = "inbox", who: str = "", since: str | None = None) -> dict[str, Any]:
+    """Read the human desk inbox (summary/inbox/open/handoff); strictly read-only."""
+
+    from . import desk_store
+
+    try:
+        return desk_store.get_inbox_view(view, who=who, since=since, config=_config())
+    except desk_store.DeskError as exc:
+        return _structured_error(
+            str(exc),
+            "desk_error",
+            "Use view summary|inbox|open|handoff and an ISO-8601 since timestamp",
+        )
+
+
+def desk_update(
+    item_id: str, action: str, text: str = "", who: str = "agent", ask_again: bool = False
+) -> dict[str, Any]:
+    """Update a desk item: take, reply or close ONLY — never a verdict or resolution."""
+
+    from . import desk_store
+
+    cfg = _config()
+    action_value = str(action or "").strip()
+    if action_value not in ("take", "reply", "close"):
+        return _structured_error(
+            f"action must be one of ('take', 'reply', 'close'), got {action!r}",
+            "action_refused",
+            "Verdicts (answer/choose/sent/resolve) are human-only; use the stemma desk CLI",
+        )
+    try:
+        if action_value == "take":
+            return desk_store.take_item(item_id, who, config=cfg)
+        if action_value == "reply":
+            return desk_store.reply_item(item_id, text, who, role="agent", ask_again=ask_again, config=cfg)
+        return desk_store.close_item(item_id, text, who, role="agent", config=cfg)
+    except desk_store.DeskError as exc:
+        return _structured_error(str(exc), "desk_error", "Check the item id and the required text")
 
 
 def matchid_search(query: str, page: int = 1, size: int = 20, max_pages: int = 1) -> dict[str, Any]:
@@ -343,9 +515,10 @@ _READ_ONLY_LOCAL_TOOLS = {
     "archive_policy",
     "claims_summary",
     "search_links",
+    "desk_inbox",
 }
 _READ_ONLY_NETWORK_TOOLS = {"matchid_search"}
-_LOCAL_WRITE_TOOLS = {"enhance_crop", "registry_log"}
+_LOCAL_WRITE_TOOLS = {"enhance_crop", "registry_log", "desk_enqueue", "desk_update"}
 _EXTERNAL_VISION_TOOLS = {"vision_screen", "vision_transcribe"}
 
 
@@ -381,6 +554,9 @@ TOOL_FUNCTIONS = (
     archive_policy,
     claims_summary,
     search_links,
+    desk_enqueue,
+    desk_inbox,
+    desk_update,
 )
 
 
@@ -441,6 +617,9 @@ __all__ = [
     "build_server",
     "claims_summary",
     "convert_republican_date",
+    "desk_enqueue",
+    "desk_inbox",
+    "desk_update",
     "enhance_crop",
     "gedcom_audit",
     "gedcom_check",

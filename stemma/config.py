@@ -121,6 +121,7 @@ class StemmaConfig:
     connectors: dict[str, Any] = field(default_factory=dict)
     gedcom: dict[str, Any] = field(default_factory=dict)
     registry: dict[str, Any] = field(default_factory=dict)
+    desk: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
     config_file: Path | None = None
 
@@ -150,8 +151,13 @@ class StemmaConfig:
                 "user_agent": USER_AGENT,
                 "portals": {},
                 "policy_overrides": {},
+                "custom_search_sites": {},
             },
             self.connectors,
+        )
+        self.desk = _merge(
+            {"port": 8865, "lang": "fr", "max_upload_mb": 25, "keep_files_days": 30},
+            self.desk,
         )
         self.registry = _merge({"require_positive_control": False}, self.registry)
         gedcom_input = dict(self.gedcom)
@@ -215,6 +221,7 @@ class StemmaConfig:
             connectors=raw.get("connectors", {}) or {},
             gedcom=raw.get("gedcom", {}) or {},
             registry=raw.get("registry", {}) or {},
+            desk=raw.get("desk", {}) or {},
             raw=raw,
             config_file=config_file,
         )
@@ -237,6 +244,7 @@ class StemmaConfig:
             connectors=loaded.get("connectors", {}) or {},
             gedcom=loaded.get("gedcom", {}) or {},
             registry=loaded.get("registry", {}) or {},
+            desk=loaded.get("desk", {}) or {},
             raw=loaded,
             config_file=config_path,
         )

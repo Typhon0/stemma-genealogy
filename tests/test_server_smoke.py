@@ -29,6 +29,9 @@ EXPECTED_TOOLS = {
     "archive_policy",
     "claims_summary",
     "search_links",
+    "desk_enqueue",
+    "desk_inbox",
+    "desk_update",
 }
 
 # name -> (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
@@ -48,6 +51,9 @@ EXPECTED_ANNOTATIONS = {
     "archive_policy": (True, False, True, False),
     "claims_summary": (True, False, True, False),
     "search_links": (True, False, True, False),
+    "desk_enqueue": (False, False, False, False),
+    "desk_inbox": (True, False, True, False),
+    "desk_update": (False, False, False, False),
 }
 
 
@@ -309,7 +315,7 @@ def test_stdio_mcp_smoke_initialize_and_tools_list(tmp_path: Path) -> None:
     assert 2 in responses, stderr[-2000:]
     tools = responses[2]["result"]["tools"]
     assert {tool["name"] for tool in tools} == EXPECTED_TOOLS
-    assert len(tools) == 15
+    assert len(tools) == 18
     for tool in tools:
         properties = tool.get("inputSchema", {}).get("properties", {})
         assert PRIVILEGED.isdisjoint(properties), tool["name"]

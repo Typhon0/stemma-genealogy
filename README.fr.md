@@ -59,6 +59,12 @@ Jean Dupont, Marie Martin et Commune-Test.
   `positive_control` vérifiable pour toute affirmation `verified_empty` ;
   `connectors.policy_overrides: {}` permet de surcharger la politique
   d’hôtes curatée.
+- Le bureau humain (`stemma desk` + `state/desk.db`, SQLite WAL) confie
+  recherches, courriers, décisions et arbitrations de mots (`word_crop`) à
+  un humain : liens honnêtes, contrôle positif exigé pour un `not-found`,
+  verdicts annulables et texte externe signalé sans jamais être bloqué.
+  Les verdicts restent réservés à l’humain et ne sont jamais exposés en
+  outils MCP.
 
 La phase 1 est une transcription littérale. Avant de clore un acte, couvrez
 l’officier, les signatures et la continuation. Les lectures concurrentes sont
@@ -77,7 +83,7 @@ stemma-mcp
 stemma mcp
 ```
 
-Le serveur stdio expose des outils compacts et paginés. Les sélecteurs
+Le serveur stdio expose 18 outils compacts et paginés. Les sélecteurs
 privilégiés de moteur, crop, budget, phase et effort ne sont pas des paramètres
 d’outils. Sans l’extra, le message est `Install stemma[mcp]`.
 
