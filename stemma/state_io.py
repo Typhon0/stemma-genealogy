@@ -2,6 +2,8 @@
 
 State files are append-only JSONL unless a caller explicitly replaces a JSON
 snapshot.  Writers use an adjacent lock file, flush, and fsync before returning.
+The locked transaction primitive is adapted from ideas in the
+ethical-genealogy-agent-kit project (MIT License, commit d4785f2).
 """
 
 from __future__ import annotations
@@ -10,7 +12,7 @@ import fcntl
 import json
 import os
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,11 +122,57 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return records
 
 
+def locked_jsonl_transaction(
+    path: str | Path,
+    fn: Callable[[list[dict[str, Any]]], Sequence[Mapping[str, Any]] | Mapping[str, Any] | None],
+) -> list[dict[str, Any]]:
+    """Run *fn* and append its records while holding the JSONL lock once.
+
+    The callback receives a strictly parsed snapshot of the existing records.
+    Its return value may be one mapping, a sequence of mappings, or ``None``.
+    All returned records are encoded before one append handle is opened, then
+    flushed and fsynced before the lock is released.  Callers must not call
+    :func:`append_jsonl` for the same file from inside *fn*: flock exclusion is
+    between open file descriptions, so nesting the lock can deadlock.
+    """
+
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = destination.with_name(destination.name + ".lock")
+    with file_lock(lock_path):
+        existing = read_jsonl(destination)
+        produced = fn(existing)
+        if produced is None:
+            raw_records: list[Mapping[str, Any]] = []
+        elif isinstance(produced, Mapping):
+            raw_records = [produced]
+        elif isinstance(produced, Sequence) and not isinstance(produced, (str, bytes, bytearray)):
+            raw_records = list(produced)
+        else:
+            raise TypeError("locked_jsonl_transaction callback must return a mapping, a sequence, or None")
+
+        records: list[dict[str, Any]] = []
+        for index, record in enumerate(raw_records):
+            if not isinstance(record, Mapping):
+                raise TypeError(f"Transaction record {index} is not a mapping")
+            records.append(dict(record))
+        encoded = "".join(
+            json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n" for record in records
+        )
+        if records:
+            with destination.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+        return records
+
+
 __all__ = [
     "append_jsonl",
     "atomic_write_json",
     "atomic_write_text",
     "file_lock",
+    "locked_jsonl_transaction",
     "now_iso",
     "read_jsonl",
 ]
