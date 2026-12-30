@@ -1,10 +1,12 @@
 # Stemma
 
 Stemma est un framework Python open source sous licence MIT pour la recherche
-généalogique rigoureuse. La version 0.1 est une tranche verticale : validation
+généalogique rigoureuse. La version 0.2 est une tranche verticale : validation
 GEDCOM et index de sources, état humain durable, crops vérifiés, appels vision
-limités et connecteurs prudents. Les exemples sont synthétiques ; les arbres
-privés, empreintes privées et chemins locaux privés n’ont pas leur place ici.
+limités, connecteurs prudents, claims à sources événementielles, gardes
+personnes vivantes et export GEDCOM redacté. Les exemples sont synthétiques ;
+les arbres privés, empreintes privées et chemins locaux privés n’ont pas leur
+place ici.
 
 ## Installation
 
@@ -50,6 +52,13 @@ Jean Dupont, Marie Martin et Commune-Test.
   `stemma.yaml`.
 - Les résultats MatchID contiennent un avertissement explicite sur les
   personnes vivantes.
+- `gedcom-redact` produit un export GEDCOM redacté (personnes vivantes
+  masquées) avec auto-audit homonymes sûr ; `living scan` et `audit-staged`
+  bloquent toute fuite de noms de personnes vivantes.
+- `registry.require_positive_control: true` (modèle) exige un
+  `positive_control` vérifiable pour toute affirmation `verified_empty` ;
+  `connectors.policy_overrides: {}` permet de surcharger la politique
+  d’hôtes curatée.
 
 La phase 1 est une transcription littérale. Avant de clore un acte, couvrez
 l’officier, les signatures et la continuation. Les lectures concurrentes sont

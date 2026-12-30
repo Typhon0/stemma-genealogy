@@ -1,6 +1,6 @@
 # Architecture & Module Reference
 
-A compact technical deep-dive into Stemma `0.1.0`. Every name below is verified against
+A compact technical deep-dive into Stemma `0.2.0`. Every name below is verified against
 the code on disk.
 
 ## Design principles
@@ -18,15 +18,34 @@ the code on disk.
 - **Read-only validators.** `gedcom-check`, `index-check`, `lint-stale`, and `stats`
   never mutate the tree; there is no blind repair mode.
 
+## Threat boundaries (explicit)
+
+Stemma has exactly **two** trust boundaries; everything else is defense in depth.
+
+1. **MCP read-only contract (sandboxed clients).** The FastMCP stdio server exposes a
+   fixed set of 15 tools annotated with `ToolAnnotations`. Privileged selectors
+   (engine, crop, budget, phase, effort, tombstones path) are **not** tool parameters —
+   they are fixed server-side via environment variables and `stemma.yaml`, so a
+   connected client cannot escalate its own privileges. Paths are confined by
+   `RepoGuard` and `server._assert_symlink_safe` (symlink components rejected before
+   `.resolve()`). HITL resolution is deliberately **not** exposed as an MCP tool.
+2. **Git/CLI/connector boundary (the effective shell barrier).** `pre-commit` is
+   hygiene only — it cannot stop `git commit --no-verify`. The enforced gate is the
+   CLI: `phase2 apply` (requires `STEMMA_PHASE=2`, runs under `state/phase2.lock`,
+   re-verifies hashes and tombstones, returns explicit `git add -- <path>` commands,
+   never `git add -A`), `audit-staged`, and human validation. On the connector side,
+   anti-bot walls raise a `HitlPauseError` and wait for a human; the connector never
+   clicks, solves, or circumvents, and `unavailable` never becomes `verified_empty`.
+
 ## Module map
 
 ### `stemma/` (core package)
 
 | Module | Responsibility |
 | --- | --- |
-| `__init__.py` | `__version__ = "0.1.0"` |
-| `cli.py` | argparse CLI, 16 subcommands, deliberately lazy optional imports |
-| `server.py` | FastMCP stdio server, 12 tools, `ToolAnnotations`, `_assert_symlink_safe` |
+| `__init__.py` | `__version__ = "0.2.0"` |
+| `cli.py` | argparse CLI, 25 subcommands, deliberately lazy optional imports |
+| `server.py` | FastMCP stdio server, 15 tools, `ToolAnnotations`, `_assert_symlink_safe` |
 | `config.py` | `StemmaConfig`, `RepoGuard`, `RepoGuardError`, `ConfigError`, `DEFAULT_PATHS`, `USER_AGENT`, env/dotenv loading |
 | `gedcom_model.py` | Strict GEDCOM 5.5.1 parser; `check`/`audit`, `biological_audit`, `event_evidence`, `possibly_living`, Tarjan SCC + implex, `semantic_diff`, `lint_stale`, `stats`, `query` |
 | `dates.py` | GEDCOM date parsing, Republican `convert_republican_date`/`detect_republican_date`, ambiguous-numeric + `BET`/`FROM` range handling |
@@ -36,11 +55,18 @@ the code on disk.
 | `index_check.py` | `check_index`, `parse_index`, `init_tombstones`, FR/EN key maps, tombstone enforcement |
 | `phase2.py` | `plan_phase2`, `apply_phase2`, `audit_staged`, `Phase2Error` |
 | `source_integrity.py` | `SourceLocator`, magic-byte/MIME validation, no-clobber writes, `O_NOFOLLOW`, PNG/JPEG truncation, independence groups, `sha256_file` |
-| `state_io.py` | `file_lock`, `atomic_write_json`, `atomic_write_text`, `append_jsonl`, `read_jsonl`, `now_iso` |
+| `state_io.py` | `file_lock`, `atomic_write_json`, `atomic_write_text`, `append_jsonl`, `read_jsonl`, `locked_jsonl_transaction`, `now_iso` |
 | `hitl.py` | `HitlPauseError`, `record_pause`, `resolve_pause`, active-pause reconstruction |
 | `arbitration.py` | Append-only `Vxx-Cxx` reading arbitration (`add`/`list`/`resolve`) |
-| `registry.py` | Purged-register registry (`query_registry`, `add_registry_entry`) |
+| `registry.py` | Purged-register registry (`query_registry`, `add_registry_entry`); `verified_empty` guarded by `require_positive_control` with verifiable `positive_control` (`query`/`matched`/`evidence_ref`) |
 | `sas.py` | `purge_staging` — staging-only, recoverable purge |
+| `archive_policy.py` | Curated host policy (`allow`/`human_only`/`locked`) from `data/archives_policy.json` plus `connectors.policy_overrides`; reads `state/hitl_pauses.jsonl` read-only |
+| `search_links.py` | Pre-filled human search links accompanying HITL pauses (pure stdlib, zero network) |
+| `reading_qa.py` | Reading QA: register order checks, protected-token diffs (`diff_protected_tokens`), blind-reader paleography benchmarks |
+| `claims.py` | Event-sourced claims in `state/claims.jsonl`; `project_claims` reconstructs state from the append-only log; exact multi-segment quote verification against confined transcripts; persistent `refuted` |
+| `identity.py` | Archive-tuned, transparent identity resolution scoring (`score_identity`, `rank_candidates`) |
+| `living.py` | Living-person privacy guards: masked registry (`living_people.json`), snippet-hash allowlist (`living_allowlist.json`), leak scanning |
+| `gedcom_redact.py` | Privacy-preserving GEDCOM redaction: skeleton records for living people, fixed-point `latest_birth_year` DAG propagation, homonym-safe post-export self-audit |
 
 ### `stemma/connectors/`
 
@@ -53,9 +79,17 @@ the code on disk.
 | `ad60.py` | AD60 pilot portal connector |
 | `agatha.py` | Agatha pilot portal connector |
 | `matchid.py` | Hardened MatchID search client + living-persons note |
+| `refusals.py` | Refusal taxonomy for portal responses (captcha/login/rate-limit/block/paywall/server error); pure detection, zero bypass |
+| `_sanitize.py` | Deterministic sanitizer for **external text fields only** (invisible/bidi/encoded chars); never called on binary payloads |
 | `throttle.py` | Persistent per-host `Throttle` (sliding hourly budget, 403 quarantine, `Retry-After`) |
 | `cdp.py` | Chrome DevTools Protocol discovery + zero-npm Node bridge |
 | `_cdp/cdp.mjs` | Node CDP bridge script (no npm dependencies) |
+
+### `stemma/data/`
+
+| File | Responsibility |
+| --- | --- |
+| `archives_policy.json` | Curated host policy data (`allow`/`human_only`/`locked` per portal host, with terms links); shipped in wheel and sdist; overridden by `connectors.policy_overrides` |
 
 ## Durable `state/` artifacts
 
@@ -76,6 +110,10 @@ All workflow state is written under `state/` (configurable via `paths.state`).
 | `rate_limits.lock` | `connectors/throttle.py` | Lock for throttle state |
 | `phase2.lock` | `phase2.py` | Lock guarding the phase-2 verify+apply section |
 | `phase2_backups/<timestamp>/` | `phase2.py` | Rollback backups for applied files |
+| `claims.jsonl` | `claims.py` | Append-only event-sourced claim log; appended under `locked_jsonl_transaction` |
+| `living_people.json` | `living.py` | Plaintext living-person registry (never committed; blocked by `audit-staged`) |
+| `living_allowlist.json` | `living.py` | `(path, snippet_hash)` scan exemptions with masked matches only |
+| `reading_benchmark/` | `reading_qa.py` | Private blind-reader benchmark set (`set.json`) and `runs.jsonl` |
 
 ## Phase 1 → Phase 2 promotion pipeline
 
@@ -148,4 +186,4 @@ returned alongside the counts.
 
 CI (`.github/workflows/ci.yml`) runs Python 3.11–3.13 with `uv sync --extra dev` only —
 no `mcp`/`vision` extras — so the core is proven to import and test standalone
-(199 offline tests).
+(505 offline tests).

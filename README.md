@@ -8,7 +8,7 @@ in the loop at every promotion step.
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-`1 core dependency (pyyaml)` · `199 offline tests` · `FastMCP stdio`
+`1 core dependency (pyyaml)` · `505 offline tests` · `FastMCP stdio`
 
 [Français](README.fr.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
 
@@ -63,7 +63,7 @@ stemma index-check
 
 ```bash
 # Verify the framework itself
-uv run pytest        # 199 offline tests
+uv run pytest        # 505 offline tests
 uv run ruff check .
 ```
 
@@ -159,7 +159,7 @@ STEMMA_REPO_ROOT = "/path/to/your/stemma-repo"
 
 ## Tool & CLI Reference
 
-### MCP tools (12)
+### MCP tools (15)
 
 Annotations are read directly from `stemma/server.py`.
 
@@ -173,12 +173,15 @@ Annotations are read directly from `stemma/server.py`.
 | `budget_status` | Current vision budget | true | false | true | false |
 | `hitl_status` | Active HITL pauses | true | false | true | false |
 | `matchid_search` | MatchID search (living-persons notice) | true | false | true | true |
+| `archive_policy` | Classify a portal host against the archive policy | true | false | true | false |
+| `claims_summary` | Event-sourced claims summary | true | false | true | false |
+| `search_links` | Pre-filled human search links (no network) | true | false | true | false |
 | `enhance_crop` | Create a verified act crop | false | false | false | false |
 | `registry_log` | Query / append registry entry | false | false | false | false |
 | `vision_screen` | Navigation-only page screen | false | false | false | true |
 | `vision_transcribe` | Transcribe a verified crop | false | false | false | true |
 
-### CLI commands (16)
+### CLI commands (25)
 
 | Command | Purpose |
 | --- | --- |
@@ -198,6 +201,15 @@ Annotations are read directly from `stemma/server.py`.
 | `audit-staged` | Audit explicit Git staged paths |
 | `sas` | Staging-only storage actions (`purge`) |
 | `mcp` | Run the FastMCP stdio server |
+| `archive-policy` | Classify a portal host against the archive policy |
+| `search-links` | Build pre-filled human search links (no network) |
+| `reading` | Reading QA (`order`/`changes`/`benchmark build|sheet|score|qualify|runs`) |
+| `iiif-annotate` | Build a W3C word annotation on a IIIF service |
+| `claims` | Event-sourced claims (`add`/`add-source`/`check`/`set`/`review`/`summary`) |
+| `identity` | Archive-tuned identity scoring (`score`/`rank`) |
+| `text-check` | Audit external text for invisible/bidi/encoded chars |
+| `gedcom-redact` | Redact living people from a GEDCOM export |
+| `living` | Living-person privacy guards (`from-tree`/`scan`/`allow`) |
 
 ## Configuration (`stemma.yaml` & environment variables)
 
@@ -226,6 +238,8 @@ Annotations are read directly from `stemma/server.py`.
 | `gedcom` | `max_mother_age` / `max_father_age` | `55` / `85` |
 | `gedcom` | `living_cutoff_years` | `110` |
 | `connectors` | `min_delay_s` | `1.5` |
+| `connectors` | `policy_overrides` | `{}` (host → status override, beats curated policy) |
+| `registry` | `require_positive_control` | `true` in the template (code default `false`); a `verified_empty` claim then needs a verifiable `positive_control` |
 | `vision` | `backend` / `effort_locked` | `openai` / `low` |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full module and state-file
@@ -257,8 +271,8 @@ reference.
 ```
 stemma/
 ├── stemma/              # Core package
-│   ├── cli.py           # argparse CLI (16 subcommands)
-│   ├── server.py        # FastMCP stdio server (12 tools)
+│   ├── cli.py           # argparse CLI (25 subcommands)
+│   ├── server.py        # FastMCP stdio server (15 tools)
 │   ├── config.py        # StemmaConfig, RepoGuard, env/dotenv
 │   ├── gedcom_model.py  # Strict GEDCOM 5.5.1 parser + audits
 │   ├── dates.py         # Republican calendar, date parsing
@@ -271,12 +285,20 @@ stemma/
 │   ├── state_io.py      # file_lock, atomic_write_json, append_jsonl
 │   ├── hitl.py          # Human-in-the-loop pauses
 │   ├── arbitration.py   # Append-only Vxx-Cxx arbitration
-│   ├── registry.py      # Purged-register registry
+│   ├── registry.py      # Purged-register registry + positive control
 │   ├── sas.py           # Staging-only recoverable purge
-│   └── connectors/      # _http, _portal, iiif, ad02, ad60, agatha,
-│                        # matchid, throttle, cdp
+│   ├── archive_policy.py # Curated host policy (allow/human_only/locked)
+│   ├── search_links.py  # Pre-filled human search links (no network)
+│   ├── reading_qa.py    # Reading QA: order, diffs, benchmarks
+│   ├── claims.py        # Event-sourced claims, quote verification
+│   ├── identity.py      # Archive-tuned identity scoring
+│   ├── living.py        # Living-person registry, scan, allowlist
+│   ├── gedcom_redact.py # Privacy-preserving GEDCOM redaction
+│   ├── data/            # archives_policy.json (curated host policy)
+│   └── connectors/      # _http, _portal, _sanitize, iiif, ad02, ad60,
+│                        # agatha, matchid, refusals, throttle, cdp
 │       └── _cdp/        # cdp.mjs (zero-npm Node bridge)
-├── tests/               # 199 offline tests
+├── tests/               # 505 offline tests
 ├── evals/               # 13 synthetic scenarios
 ├── template/            # stemma init scaffold (synthetic fixtures)
 ├── skills/              # Research-workflow skill (EN/FR)
@@ -302,7 +324,7 @@ full policy. In short:
 ## Development
 
 ```bash
-uv run pytest                         # full offline suite (199 tests)
+uv run pytest                         # full offline suite (505 tests)
 uv run ruff check .                   # lint
 # Core-only import check (no optional extras):
 uv sync && uv run python -c "import stemma"
@@ -313,15 +335,20 @@ HOME=/nonexistent .venv/bin/python -m pytest tests/test_server_smoke.py -q
 CI runs a Python 3.11–3.13 matrix **without** the optional `mcp`/`vision` extras
 (`uv sync --extra dev`), so the core must import and test cleanly on its own.
 
-## Roadmap (`v0.2` — planned, not yet implemented)
+## Roadmap (post-`v0.2` — planned, not yet implemented)
 
-These are **planned** and **not yet implemented** in `v0.1`:
+Shipped in `v0.2`: event-sourced claims with multi-quote verification, archive-tuned
+identity scoring, reading QA benchmarks, living-person guards (`living`,
+`audit-staged` blocking, `gedcom-redact` redacted export), archive policy with
+positive control, refusal taxonomy, and input sanitization.
+
+These are **planned** and **not yet implemented**:
 
 - Open Archives connectors (NL / BE / FR) and ODWB (BE)
 - Gallica SRU connector
 - Streaming INSEE search without a surname
 - Local HTR/OCR search
-- GEDCOM 7.0 option and redacted export
+- GEDCOM 7.0 option
 - PDF zero-JS export
 - Connect-time IP pinning (hardening the pre-connect IP check)
 
