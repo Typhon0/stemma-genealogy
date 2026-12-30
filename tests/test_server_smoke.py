@@ -12,7 +12,7 @@ import pytest
 
 from stemma import server
 
-PRIVILEGED = {"model", "crop_acte", "budget_file", "phase", "effort"}
+PRIVILEGED = {"model", "crop_acte", "budget_file", "phase", "effort", "tombstones_path", "living_list", "show"}
 EXPECTED_TOOLS = {
     "gedcom_query",
     "gedcom_audit",
@@ -26,6 +26,9 @@ EXPECTED_TOOLS = {
     "registry_log",
     "hitl_status",
     "matchid_search",
+    "archive_policy",
+    "claims_summary",
+    "search_links",
 }
 
 # name -> (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
@@ -42,6 +45,9 @@ EXPECTED_ANNOTATIONS = {
     "registry_log": (False, False, False, False),
     "vision_screen": (False, False, False, True),
     "vision_transcribe": (False, False, False, True),
+    "archive_policy": (True, False, True, False),
+    "claims_summary": (True, False, True, False),
+    "search_links": (True, False, True, False),
 }
 
 
@@ -303,7 +309,7 @@ def test_stdio_mcp_smoke_initialize_and_tools_list(tmp_path: Path) -> None:
     assert 2 in responses, stderr[-2000:]
     tools = responses[2]["result"]["tools"]
     assert {tool["name"] for tool in tools} == EXPECTED_TOOLS
-    assert len(tools) == 12
+    assert len(tools) == 15
     for tool in tools:
         properties = tool.get("inputSchema", {}).get("properties", {})
         assert PRIVILEGED.isdisjoint(properties), tool["name"]

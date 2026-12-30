@@ -70,6 +70,15 @@ def _parser() -> argparse.ArgumentParser:
     registry_add.add_argument("--status")
     registry_add.add_argument("--screened-by")
     registry_add.add_argument("--verified-empty", action="store_true")
+    registry_add.add_argument("--collection")
+    registry_add.add_argument("--reference")
+    registry_add.add_argument("--query", help="positive_control.query")
+    registry_add.add_argument("--matched", help="positive_control.matched")
+    registry_add.add_argument("--positive-control", help="JSON object for the positive_control mapping")
+    registry_add.add_argument("--evidence-ref", help="positive_control.evidence_ref")
+    registry_add.add_argument("--refusal-kind")
+    registry_add.add_argument("--result")
+    registry_add.add_argument("--search-capability")
     _add_root(registry_add)
 
     date = subcommands.add_parser("date", help="Convert a French Republican date")
@@ -151,6 +160,154 @@ def _parser() -> argparse.ArgumentParser:
 
     mcp = subcommands.add_parser("mcp", help="Run the FastMCP stdio server")
     _add_root(mcp)
+
+    archive_policy = subcommands.add_parser("archive-policy", help="Classify a portal host against the archive policy")
+    archive_policy.add_argument("url_or_host")
+    _add_root(archive_policy)
+
+    search_links = subcommands.add_parser("search-links", help="Build pre-filled human search links (no network)")
+    search_links.add_argument("--surname", required=True)
+    search_links.add_argument("--given", default="")
+    search_links.add_argument("--year-from", type=int, default=None)
+    search_links.add_argument("--year-to", type=int, default=None)
+    search_links.add_argument("--place", default="")
+    search_links.add_argument("--site", action="append", default=None, help="Restrict to this site key (repeatable)")
+    search_links.add_argument(
+        "--disable-site", action="append", default=None, help="Exclude this site key (repeatable)"
+    )
+    _add_root(search_links)
+
+    reading = subcommands.add_parser("reading", help="Reading quality assurance (order, diff, benchmark)")
+    reading_sub = reading.add_subparsers(dest="reading_command", required=True)
+    reading_order = reading_sub.add_parser("order", help="Check register entry ordering (accepts - for stdin)")
+    reading_order.add_argument("file")
+    _add_root(reading_order)
+    reading_changes = reading_sub.add_parser("changes", help="Diff two readings, flagging protected-token changes")
+    reading_changes.add_argument("before")
+    reading_changes.add_argument("after")
+    reading_changes.add_argument("--lang", choices=("fr", "de", "en", "nl"), default="fr")
+    reading_changes.add_argument("--check-capitals", dest="check_capitals", action="store_true", default=None)
+    reading_changes.add_argument("--no-capitals", dest="check_capitals", action="store_false")
+    _add_root(reading_changes)
+    reading_benchmark = reading_sub.add_parser("benchmark", help="Blind-reader paleography benchmark")
+    benchmark_sub = reading_benchmark.add_subparsers(dest="benchmark_command", required=True)
+    benchmark_build = benchmark_sub.add_parser("build")
+    benchmark_build.add_argument("--input", default=None, help="JSON file with benchmark items")
+    _add_root(benchmark_build)
+    benchmark_sheet = benchmark_sub.add_parser("sheet")
+    benchmark_sheet.add_argument("--out", required=True, help="Output directory for the blind sheet")
+    _add_root(benchmark_sheet)
+    benchmark_score = benchmark_sub.add_parser("score")
+    benchmark_score.add_argument("answers")
+    benchmark_score.add_argument("--reader", required=True)
+    benchmark_score.add_argument("--ignore-accents", action="store_true")
+    _add_root(benchmark_score)
+    benchmark_qualify = benchmark_sub.add_parser("qualify")
+    benchmark_qualify.add_argument("answers")
+    benchmark_qualify.add_argument("--reader", required=True)
+    benchmark_qualify.add_argument("--ignore-accents", action="store_true")
+    _add_root(benchmark_qualify)
+    benchmark_runs = benchmark_sub.add_parser("runs")
+    _add_root(benchmark_runs)
+
+    iiif_annotate = subcommands.add_parser("iiif-annotate", help="Build a W3C word annotation on a IIIF service")
+    iiif_annotate.add_argument("--service", required=True, help="IIIF Image API service URL")
+    iiif_annotate.add_argument("--box", required=True, help="Percent box: x,y,w,h (floats 0..100)")
+    iiif_annotate.add_argument("--reading", required=True)
+    iiif_annotate.add_argument("--status", default="tentative")
+    iiif_annotate.add_argument("--source-sha256", default=None)
+    iiif_annotate.add_argument("--crop-sha256", default=None)
+    iiif_annotate.add_argument("--entry-id", default=None)
+    _add_root(iiif_annotate)
+
+    claims = subcommands.add_parser("claims", help="Event-sourced genealogy claims with verifiable evidence")
+    claims_sub = claims.add_subparsers(dest="claims_command", required=True)
+    claims_add = claims_sub.add_parser("add")
+    claims_add.add_argument("statement")
+    claims_add.add_argument("--kind", required=True)
+    claims_add.add_argument("--generation", type=int, default=None)
+    claims_add.add_argument("--source-id", required=True)
+    claims_add.add_argument("--quote", action="append", required=True)
+    claims_add.add_argument("--text-path", required=True)
+    claims_add.add_argument("--origin", required=True)
+    claims_add.add_argument("--independence-group", default=None)
+    claims_add.add_argument("--one-origin-because", default="")
+    claims_add.add_argument("--max-gap-chars", type=int, default=None)
+    _add_root(claims_add)
+    claims_add_source = claims_sub.add_parser("add-source")
+    claims_add_source.add_argument("claim_id")
+    claims_add_source.add_argument("--source-id", required=True)
+    claims_add_source.add_argument("--quote", action="append", required=True)
+    claims_add_source.add_argument("--text-path", required=True)
+    claims_add_source.add_argument("--origin", required=True)
+    claims_add_source.add_argument("--independence-group", default=None)
+    claims_add_source.add_argument("--supersedes-source-id", default=None)
+    claims_add_source.add_argument("--max-gap-chars", type=int, default=None)
+    _add_root(claims_add_source)
+    claims_check = claims_sub.add_parser("check")
+    claims_check.add_argument("--claim-id", default=None)
+    _add_root(claims_check)
+    claims_set = claims_sub.add_parser("set")
+    claims_set.add_argument("claim_id")
+    claims_set.add_argument("status", choices=("open", "proved", "refuted"))
+    claims_set.add_argument("--reason", default="")
+    claims_set.add_argument("--one-origin-because", default="")
+    _add_root(claims_set)
+    claims_review = claims_sub.add_parser("review")
+    claims_review.add_argument("claim_id")
+    claims_review.add_argument("--reviewer", required=True)
+    claims_review.add_argument("--kind", required=True, choices=("human", "ai", "peer"))
+    claims_review.add_argument("--verdict", required=True)
+    claims_review.add_argument("--note", default="")
+    _add_root(claims_review)
+    claims_summary = claims_sub.add_parser("summary")
+    _add_root(claims_summary)
+
+    identity = subcommands.add_parser("identity", help="Archive-tuned identity resolution scoring")
+    identity_sub = identity.add_subparsers(dest="identity_command", required=True)
+    identity_score = identity_sub.add_parser("score")
+    identity_score.add_argument("record_a")
+    identity_score.add_argument("record_b")
+    _add_root(identity_score)
+    identity_rank = identity_sub.add_parser("rank")
+    identity_rank.add_argument("target")
+    identity_rank.add_argument("candidates")
+    _add_root(identity_rank)
+
+    text_check = subcommands.add_parser("text-check", help="Audit external text for invisible/bidi/encoded chars")
+    text_check.add_argument("file", help="File to inspect, or - for stdin")
+    text_check.add_argument("--json", action="store_true", help="Print the full JSON report")
+    _add_root(text_check)
+
+    gedcom_redact = subcommands.add_parser("gedcom-redact", help="Redact living people from a GEDCOM export")
+    gedcom_redact.add_argument("input")
+    gedcom_redact.add_argument("--output", required=True)
+    gedcom_redact.add_argument("--root-xref", default=None)
+    gedcom_redact.add_argument("--direction", choices=("ancestors", "descendants", "both"), default=None)
+    gedcom_redact.add_argument("--max-generations", type=int, default=None)
+    gedcom_redact.add_argument("--living-cutoff-years", type=int, default=None)
+    gedcom_redact.add_argument("--today", default=None, help="Reference date YYYY-MM-DD")
+    _add_root(gedcom_redact)
+
+    living = subcommands.add_parser("living", help="Living-person privacy guards (registry, scan, allowlist)")
+    living_sub = living.add_subparsers(dest="living_command", required=True)
+    living_from_tree = living_sub.add_parser("from-tree")
+    living_from_tree.add_argument("gedcom_path", nargs="?", default=None)
+    living_from_tree.add_argument("--write", action="store_true")
+    living_from_tree.add_argument("--living-cutoff-years", type=int, default=None)
+    living_from_tree.add_argument("--today", default=None, help="Reference date YYYY-MM-DD")
+    _add_root(living_from_tree)
+    living_scan = living_sub.add_parser("scan")
+    living_scan.add_argument("paths", nargs="*", default=None)
+    living_scan.add_argument("--include-initials", action="store_true")
+    living_scan.add_argument("--show", action="store_true")
+    _add_root(living_scan)
+    living_allow = living_sub.add_parser("allow")
+    living_allow.add_argument("path")
+    living_allow.add_argument("--snippet-hash", required=True)
+    living_allow.add_argument("--masked-match", required=True)
+    living_allow.add_argument("--reason", required=True)
+    _add_root(living_allow)
     return parser
 
 
@@ -162,6 +319,68 @@ def _config(args: argparse.Namespace) -> Any:
     from .config import StemmaConfig
 
     return StemmaConfig.load(_root(args), required=False)
+
+
+def _read_text_source(value: str) -> str:
+    """Read UTF-8 text from a file path, or from stdin when *value* is ``-``."""
+
+    if value == "-":
+        return sys.stdin.read()
+    return Path(value).read_text(encoding="utf-8")
+
+
+def _parse_today(value: str | None) -> Any:
+    """Parse a ``YYYY-MM-DD`` reference date; ``None`` keeps the caller default."""
+
+    if value is None:
+        return None
+    from datetime import date
+
+    return date.fromisoformat(value)
+
+
+def _living_cutoff(args: argparse.Namespace, cfg: Any) -> int:
+    if args.living_cutoff_years is not None:
+        return int(args.living_cutoff_years)
+    return int(cfg.gedcom.get("living_cutoff_years", 110))
+
+
+def _load_json_mapping(path: str, label: str) -> dict[str, Any]:
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be a JSON object: {path}")
+    return value
+
+
+def _parse_box(value: str) -> list[float]:
+    """Parse a ``x,y,w,h`` percent box into four floats."""
+
+    try:
+        parts = [float(part) for part in str(value).split(",")]
+    except ValueError as exc:
+        raise ValueError("--box must be four comma-separated numbers: x,y,w,h") from exc
+    if len(parts) != 4:
+        raise ValueError("--box must be four comma-separated numbers: x,y,w,h")
+    return parts
+
+
+def _default_scan_paths(cfg: Any) -> list[str]:
+    """Default `living scan` scope: every repo file except .git and state/."""
+
+    root = cfg.root.resolve()
+    state = cfg.state_path.resolve()
+    paths: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root) or resolved.is_relative_to(state):
+            continue
+        relative = resolved.relative_to(root)
+        if ".git" in relative.parts:
+            continue
+        paths.append(relative.as_posix())
+    return paths
 
 
 def _print(value: Any) -> None:
@@ -224,10 +443,30 @@ def _registry_entry(args: argparse.Namespace) -> dict[str, Any]:
         ("portal", args.portal),
         ("status", args.status),
         ("screened_by", args.screened_by),
+        ("collection", args.collection),
+        ("reference", args.reference),
+        ("refusal_kind", args.refusal_kind),
+        ("result", args.result),
+        ("search_capability", args.search_capability),
     )
     for key, argument in fields:
         if argument is not None:
             value[key] = argument
+    control: dict[str, Any] = {}
+    if args.positive_control is not None:
+        parsed = json.loads(args.positive_control) if isinstance(args.positive_control, str) else args.positive_control
+        if not isinstance(parsed, dict):
+            raise ValueError("--positive-control must be a JSON object")
+        control.update(parsed)
+    for key, argument in (
+        ("query", args.query),
+        ("matched", args.matched),
+        ("evidence_ref", args.evidence_ref),
+    ):
+        if argument is not None:
+            control[key] = argument
+    if control:
+        value["positive_control"] = control
     if args.verified_empty:
         value["verified_empty"] = True
     return value
@@ -366,6 +605,244 @@ def _dispatch(args: argparse.Namespace) -> tuple[Any, int]:
         from .server import main as server_main
 
         return None, server_main()
+    if command == "archive-policy":
+        from .archive_policy import classify_host
+
+        return classify_host(args.url_or_host, config=_config(args)), 0
+    if command == "search-links":
+        from .search_links import build_search_links
+
+        return (
+            build_search_links(
+                args.surname,
+                given=args.given,
+                year_from=args.year_from,
+                year_to=args.year_to,
+                place=args.place,
+                sites=args.site,
+                disabled_sites=args.disable_site,
+            ),
+            0,
+        )
+    if command == "reading":
+        from .reading_qa import (
+            build_benchmark_set,
+            check_register_order,
+            diff_protected_tokens,
+            export_benchmark_sheet,
+            list_benchmark_runs,
+            qualify_blind_reader,
+            score_reading_answers,
+        )
+
+        cfg = _config(args)
+        if args.reading_command == "order":
+            return check_register_order(_read_text_source(args.file)), 0
+        if args.reading_command == "changes":
+            return (
+                diff_protected_tokens(
+                    _read_text_source(args.before),
+                    _read_text_source(args.after),
+                    lang=args.lang,
+                    check_capitals=args.check_capitals,
+                ),
+                0,
+            )
+        if args.benchmark_command == "build":
+            return build_benchmark_set(config=cfg, input_path=args.input), 0
+        if args.benchmark_command == "sheet":
+            return export_benchmark_sheet(args.out, config=cfg), 0
+        if args.benchmark_command == "score":
+            return (
+                score_reading_answers(
+                    args.answers,
+                    reader=args.reader,
+                    ignore_accents=args.ignore_accents,
+                    config=cfg,
+                ),
+                0,
+            )
+        if args.benchmark_command == "qualify":
+            report = qualify_blind_reader(
+                args.answers,
+                reader=args.reader,
+                ignore_accents=args.ignore_accents,
+                config=cfg,
+            )
+            return report, 0 if report["qualified"] else 1
+        return list_benchmark_runs(config=cfg), 0
+    if command == "iiif-annotate":
+        from .connectors.iiif import build_word_annotation
+
+        return (
+            build_word_annotation(
+                args.service,
+                _parse_box(args.box),
+                args.reading,
+                status=args.status,
+                source_sha256=args.source_sha256,
+                crop_sha256=args.crop_sha256,
+                entry_id=args.entry_id,
+            ),
+            0,
+        )
+    if command == "claims":
+        from .claims import (
+            DEFAULT_MAX_GAP_CHARS,
+            add_review,
+            add_source,
+            check_claims,
+            claims_summary,
+            create_claim,
+            set_claim_status,
+        )
+
+        cfg = _config(args)
+        if args.claims_command == "add":
+            max_gap = args.max_gap_chars if args.max_gap_chars is not None else DEFAULT_MAX_GAP_CHARS
+            return (
+                create_claim(
+                    args.statement,
+                    kind=args.kind,
+                    generation=args.generation,
+                    source_id=args.source_id,
+                    quotes=args.quote,
+                    text_path=args.text_path,
+                    origin=args.origin,
+                    independence_group=args.independence_group,
+                    one_origin_because=args.one_origin_because,
+                    max_gap_chars=max_gap,
+                    config=cfg,
+                ),
+                0,
+            )
+        if args.claims_command == "add-source":
+            max_gap = args.max_gap_chars if args.max_gap_chars is not None else DEFAULT_MAX_GAP_CHARS
+            return (
+                add_source(
+                    args.claim_id,
+                    source_id=args.source_id,
+                    quotes=args.quote,
+                    text_path=args.text_path,
+                    origin=args.origin,
+                    independence_group=args.independence_group,
+                    supersedes_source_id=args.supersedes_source_id,
+                    max_gap_chars=max_gap,
+                    config=cfg,
+                ),
+                0,
+            )
+        if args.claims_command == "check":
+            report = check_claims(config=cfg, claim_id=args.claim_id)
+            return report, 0 if report["valid"] else 1
+        if args.claims_command == "set":
+            return (
+                set_claim_status(
+                    args.claim_id,
+                    args.status,
+                    reason=args.reason,
+                    one_origin_because=args.one_origin_because,
+                    config=cfg,
+                ),
+                0,
+            )
+        if args.claims_command == "review":
+            return (
+                add_review(
+                    args.claim_id,
+                    reviewer=args.reviewer,
+                    kind=args.kind,
+                    verdict=args.verdict,
+                    note=args.note,
+                    config=cfg,
+                ),
+                0,
+            )
+        return claims_summary(config=cfg), 0
+    if command == "identity":
+        from .identity import rank_candidates, score_identity
+
+        if args.identity_command == "score":
+            return (
+                score_identity(
+                    _load_json_mapping(args.record_a, "record_a"),
+                    _load_json_mapping(args.record_b, "record_b"),
+                ),
+                0,
+            )
+        target = _load_json_mapping(args.target, "target")
+        candidates = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
+        if not isinstance(candidates, (list, dict)):
+            raise ValueError(f"candidates must be a JSON list or object: {args.candidates}")
+        return rank_candidates(target, candidates), 0
+    if command == "text-check":
+        from .connectors._sanitize import inspect_text
+
+        report = inspect_text(_read_text_source(args.file))
+        status = 0 if report["safe"] else 1
+        if args.json:
+            return report, status
+        lines = [f"safe: {str(report['safe']).lower()}", f"stripped_count: {report['stripped_count']}"]
+        if report["flags"]:
+            lines.append("flags: " + ", ".join(report["flags"]))
+        for finding in report["findings"]:
+            lines.append(
+                f"finding: {finding['kind']} {finding['token']!r} decodes to "
+                f"{', '.join(finding['codepoints'])} ({finding['flag']})"
+            )
+        return "\n".join(lines), status
+    if command == "gedcom-redact":
+        from .gedcom_model import parse_gedcom
+        from .gedcom_redact import redact_gedcom
+        from .state_io import atomic_write_text
+
+        cfg = _config(args)
+        document = parse_gedcom(
+            Path(args.input),
+            enforce_lf=bool(cfg.gedcom.get("enforce_lf", True)),
+            forbid_bom=bool(cfg.gedcom.get("forbid_bom", True)),
+        )
+        text, report = redact_gedcom(
+            document,
+            living_cutoff_years=_living_cutoff(args, cfg),
+            min_parent_age=int(cfg.gedcom.get("min_parent_age", 12)),
+            min_marriage_age=int(cfg.gedcom.get("min_marriage_age", 12)),
+            today=_parse_today(args.today),
+            root_xref=args.root_xref,
+            direction=args.direction,
+            max_generations=args.max_generations,
+        )
+        atomic_write_text(args.output, text)
+        return report, 0
+    if command == "living":
+        from .living import add_allowlist_entry, from_tree, scan_paths
+
+        cfg = _config(args)
+        if args.living_command == "from-tree":
+            return (
+                from_tree(
+                    args.gedcom_path,
+                    write=args.write,
+                    config=cfg,
+                    living_cutoff_years=_living_cutoff(args, cfg),
+                    today=_parse_today(args.today),
+                ),
+                0,
+            )
+        if args.living_command == "scan":
+            paths = args.paths if args.paths else _default_scan_paths(cfg)
+            report = scan_paths(paths, config=cfg, include_initials=args.include_initials, show=args.show)
+            return report, 0 if report["valid"] else 1
+        return (
+            add_allowlist_entry(
+                args.path,
+                args.snippet_hash,
+                args.masked_match,
+                args.reason,
+                config=cfg,
+            ),
+            0,
+        )
     raise ValueError(f"Unknown command: {command}")
 
 
@@ -389,7 +866,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def command_output_is_text(args: argparse.Namespace) -> bool:
-    return args.command == "date"
+    if args.command == "date":
+        return True
+    return args.command == "text-check" and not getattr(args, "json", False)
 
 
 if __name__ == "__main__":

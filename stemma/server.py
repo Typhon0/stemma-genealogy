@@ -201,6 +201,44 @@ def hitl_status(portal: str | None = None) -> dict[str, Any]:
     return status(cfg)
 
 
+def archive_policy(url_or_host: str) -> dict[str, Any]:
+    """Classify a portal URL or host against the curated archive policy (read-only)."""
+
+    from .archive_policy import classify_host
+
+    return classify_host(url_or_host, config=_config())
+
+
+def claims_summary() -> dict[str, Any]:
+    """Return read-only claim status, generation, and proximity statistics."""
+
+    from .claims import claims_summary as summary
+
+    return summary(config=_config())
+
+
+def search_links(
+    surname: str,
+    given: str = "",
+    year_from: int | None = None,
+    year_to: int | None = None,
+    place: str = "",
+    sites: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build pre-filled human search links; pure local computation, zero network."""
+
+    from .search_links import build_search_links
+
+    return build_search_links(
+        surname,
+        given=given,
+        year_from=year_from,
+        year_to=year_to,
+        place=place,
+        sites=sites,
+    )
+
+
 def matchid_search(query: str, page: int = 1, size: int = 20, max_pages: int = 1) -> dict[str, Any]:
     """Search MatchID with bounded pagination and the living-persons notice."""
 
@@ -302,6 +340,9 @@ _READ_ONLY_LOCAL_TOOLS = {
     "convert_republican_date",
     "budget_status",
     "hitl_status",
+    "archive_policy",
+    "claims_summary",
+    "search_links",
 }
 _READ_ONLY_NETWORK_TOOLS = {"matchid_search"}
 _LOCAL_WRITE_TOOLS = {"enhance_crop", "registry_log"}
@@ -337,6 +378,9 @@ TOOL_FUNCTIONS = (
     registry_log,
     hitl_status,
     matchid_search,
+    archive_policy,
+    claims_summary,
+    search_links,
 )
 
 
@@ -392,8 +436,10 @@ __all__ = [
     "TOOL_FUNCTIONS",
     "_structured_error",
     "_wrap_tool",
+    "archive_policy",
     "budget_status",
     "build_server",
+    "claims_summary",
     "convert_republican_date",
     "enhance_crop",
     "gedcom_audit",
@@ -404,6 +450,7 @@ __all__ = [
     "main",
     "matchid_search",
     "registry_log",
+    "search_links",
     "vision_screen",
     "vision_transcribe",
 ]
